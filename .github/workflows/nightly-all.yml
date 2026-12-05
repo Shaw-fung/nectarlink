@@ -47,10 +47,14 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       commit: ${{ steps.ver.outputs.commit }}
     steps:
+      # 注意: 默认 GITHUB_TOKEN(github-actions App) 无权创建/更新 .github/workflows/*,
+      # 而上游会改动 workflow 文件, 会导致 "refusing to allow a GitHub App ... without
+      # `workflows` permission" 推送失败。故优先使用带 workflow 权限的 PAT(SYNC_TOKEN),
+      # 未配置时回退到 GITHUB_TOKEN。
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
       - name: Merge upstream main
         id: sync
         run: |
