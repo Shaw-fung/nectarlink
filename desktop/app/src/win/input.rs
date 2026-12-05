@@ -10,26 +10,28 @@ use std::{
 
 use nectarlink_core::{ButtonAction, KeyMod, MouseButton, PowerAction, SlideAction, TouchAction};
 use windows::Win32::{
-    Foundation::{LPARAM, WPARAM},
+    Foundation::{LPARAM, RECT, WPARAM},
     UI::{
         Input::{
             Ime::ImmGetDefaultIMEWnd,
             KeyboardAndMouse::{
-                GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-                KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-                MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-                MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-                MapVirtualKeyExW, SendInput, ToUnicodeEx, VIRTUAL_KEY, VK_A, VK_B, VK_BACK, VK_C, VK_CAPITAL,
-                VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F5, VK_HOME, VK_INSERT, VK_LEFT,
-                VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU, VK_NEXT,
-                VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_VOLUME_DOWN,
+                GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD,
+                INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+                KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
+                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+                MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyExW, SendInput,
+                ToUnicodeEx, VIRTUAL_KEY, VK_A, VK_B, VK_BACK, VK_C, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+                VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F5, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
+                VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MENU, VK_NEXT, VK_PRIOR,
+                VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_VOLUME_DOWN,
                 VK_VOLUME_MUTE, VK_VOLUME_UP, VK_X, VK_Y, VK_Z, VkKeyScanExW,
             },
         },
         WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-            WHEEL_DELTA, WM_IME_CONTROL,
+            GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+            SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+            SendMessageTimeoutW, WHEEL_DELTA, WM_IME_CONTROL,
         },
     },
 };
@@ -56,6 +58,50 @@ static STATE: Mutex<InputState> = Mutex::new(InputState {
     held_right: false,
     held_middle: false,
 });
+
+/// The screen a phone viewing this PC shows (#442), when it isn't the main
+/// one: its taps land there.
+static AREA: Mutex<Option<RECT>> = Mutex::new(None);
+
+/// Where absolute positions (`0.0..=1.0`) land: on the screen at `area`, or
+/// on the main screen with `None`.
+pub fn set_absolute_area(area: Option<RECT>) {
+    *AREA.lock().unwrap_or_else(|e| e.into_inner()) = area;
+}
+
+/// `(x, y)` (`0.0..=1.0` of the shown screen) as `SendInput` absolute
+/// coordinates, and the flag that goes with them.
+fn absolute(x: f32, y: f32) -> (i32, i32, MOUSE_EVENT_FLAGS) {
+    let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+    let area = *AREA.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(area) = area else {
+        return ((x * 65535.0).round() as i32, (y * 65535.0).round() as i32, MOUSE_EVENT_FLAGS(0));
+    };
+    // SAFETY: plain system metrics.
+    let desktop = unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        RECT {
+            left,
+            top,
+            right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    };
+    let (ax, ay) = on_desktop(area, desktop, x, y);
+    (ax, ay, MOUSEEVENTF_VIRTUALDESK)
+}
+
+/// A point `(x, y)` of the screen at `area` in the virtual desktop's
+/// absolute coordinates (0 to 65535 across all screens).
+fn on_desktop(area: RECT, desktop: RECT, x: f32, y: f32) -> (i32, i32) {
+    let span = |from: i32, to: i32| ((to - from).max(2) - 1) as f32;
+    let px = area.left as f32 + x * span(area.left, area.right);
+    let py = area.top as f32 + y * span(area.top, area.bottom);
+    let ax = (px - desktop.left as f32) * 65535.0 / span(desktop.left, desktop.right);
+    let ay = (py - desktop.top as f32) * 65535.0 / span(desktop.top, desktop.bottom);
+    (ax.round().clamp(0.0, 65535.0) as i32, ay.round().clamp(0.0, 65535.0) as i32)
+}
 
 fn send_inputs(inputs: &[INPUT]) {
     if inputs.is_empty() {
@@ -136,14 +182,31 @@ pub fn move_relative(dx: f32, dy: f32) {
     }
 }
 
-/// Moves the mouse cursor to normalized coordinates `(x, y)` on the primary
-/// display (`0.0..=1.0`).
+/// Moves the mouse cursor to normalized coordinates `(x, y)` on the shown
+/// screen (`0.0..=1.0`): the main one unless [`set_absolute_area`] says.
 pub fn move_absolute(x: f32, y: f32) {
     if !x.is_finite() || !y.is_finite() {
         return;
     }
-    let ax = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-    let ay = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+    let (ax, ay, desk) = absolute(x, y);
+    send_inputs(&[mouse_input(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | desk)]);
+}
+
+/// The main screen's size in pixels, where another PC's mouse moves (D432).
+pub fn main_screen_size() -> Option<(i32, i32)> {
+    // SAFETY: plain system metrics.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Moves the cursor to `(x, y)` (`0.0..=1.0`) of the main screen, whatever
+/// screen a phone is viewing (D432).
+pub fn move_to_main(x: f32, y: f32) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let (ax, ay) =
+        ((x.clamp(0.0, 1.0) * 65535.0).round() as i32, (y.clamp(0.0, 1.0) * 65535.0).round() as i32);
     send_inputs(&[mouse_input(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)]);
 }
 
@@ -153,23 +216,23 @@ pub fn mirror_touch(action: TouchAction, x: f32, y: f32) {
     if !x.is_finite() || !y.is_finite() {
         return;
     }
-    let ax = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-    let ay = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
-    let flags = match action {
-        TouchAction::Down => {
-            if let Ok(mut s) = STATE.lock() {
-                s.held_left = true;
+    let (ax, ay, desk) = absolute(x, y);
+    let flags = desk
+        | match action {
+            TouchAction::Down => {
+                if let Ok(mut s) = STATE.lock() {
+                    s.held_left = true;
+                }
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN
             }
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN
-        }
-        TouchAction::Move => MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-        TouchAction::Up => {
-            if let Ok(mut s) = STATE.lock() {
-                s.held_left = false;
+            TouchAction::Move => MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+            TouchAction::Up => {
+                if let Ok(mut s) = STATE.lock() {
+                    s.held_left = false;
+                }
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP
             }
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP
-        }
-    };
+        };
     send_inputs(&[mouse_input(ax, ay, 0, flags)]);
 }
 
@@ -264,6 +327,28 @@ pub fn type_text(text: &str) {
         wait_for_last_keystroke(BETWEEN_CHARACTERS);
         send_inputs(&keystroke);
     }
+}
+
+/// Waits, at most `limit`, until no Ctrl, Alt, Shift or Windows key is held
+/// down: the keys of a shortcut that typing follows. Typed while Ctrl or Alt
+/// is still down, characters would be shortcuts of their own. False if they
+/// are still down at the end.
+pub fn wait_for_modifiers_released(limit: Duration) -> bool {
+    let held = || {
+        [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|key| {
+            // SAFETY: a plain query of the keyboard's state; the high bit is "down now".
+            let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
+            state < 0
+        })
+    };
+    let until = Instant::now() + limit;
+    while held() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// The keyboard layout of the window being typed into, and whether Caps Lock is on;
@@ -504,6 +589,30 @@ pub fn press_key(key: &str, mods: &[KeyMod]) {
     send_inputs(&inputs);
 }
 
+/// Presses the PC's volume keys, as its own keyboard would, so Windows
+/// changes the volume and shows its pop-up (#643). False when Windows took
+/// none of them.
+pub fn press_volume_keys(keys: &[crate::volume_keys::VolumeKey]) -> bool {
+    use crate::volume_keys::VolumeKey;
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .flat_map(|key| {
+            let vk = match key {
+                VolumeKey::Up => VK_VOLUME_UP,
+                VolumeKey::Down => VK_VOLUME_DOWN,
+                VolumeKey::Mute => VK_VOLUME_MUTE,
+            };
+            [vk_input(vk, true, false), vk_input(vk, true, true)]
+        })
+        .collect();
+    if inputs.is_empty() {
+        return false;
+    }
+    // SAFETY: `inputs` is a valid slice of `INPUT` structs.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == inputs.len()
+}
+
 /// Executes a presentation slide action.
 pub fn slide(action: SlideAction) {
     let (vk, extended) = match action {
@@ -539,9 +648,149 @@ pub fn is_user_active_within_ms(max_idle_ms: u32) -> bool {
     now.wrapping_sub(info.dw_time) <= max_idle_ms
 }
 
+/// Whether the app switcher is open (Alt held) from a three-finger swipe, and
+/// when the phone last moved it.
+static SWITCHER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How long Alt stays held without word from the phone, in case it left mid-swipe.
+const SWITCHER_IDLE: Duration = Duration::from_secs(8);
+
+/// A touchpad gesture from the phone, done as Windows' own touchpad does it.
+pub fn gesture(gesture: nectarlink_core::TouchGesture) {
+    use nectarlink_core::TouchGesture as G;
+    let key = |c: u8| VIRTUAL_KEY(u16::from(c));
+    match gesture {
+        G::Search => combo(&[VK_LWIN], key(b'S')),
+        G::TaskView => combo(&[VK_LWIN], VK_TAB),
+        G::ShowDesktop => combo(&[VK_LWIN], key(b'D')),
+        // Windows 11 opens notifications with Win+N; 10's Action Center is Win+A.
+        G::Notifications => combo(&[VK_LWIN], key(if windows_11() { b'N' } else { b'A' })),
+        G::DesktopNext => combo(&[VK_CONTROL, VK_LWIN], VK_RIGHT),
+        G::DesktopPrevious => combo(&[VK_CONTROL, VK_LWIN], VK_LEFT),
+        G::ZoomIn | G::ZoomOut => {
+            let notch = if gesture == G::ZoomIn { WHEEL_DELTA as i32 } else { -(WHEEL_DELTA as i32) };
+            send_inputs(&[
+                vk_input(VK_CONTROL, false, false),
+                mouse_input(0, 0, notch, MOUSEEVENTF_WHEEL),
+                vk_input(VK_CONTROL, false, true),
+            ]);
+        }
+        G::SwitcherNext | G::SwitcherPrevious => {
+            let opening = {
+                let mut open = SWITCHER.lock().unwrap_or_else(|e| e.into_inner());
+                let opening = open.is_none();
+                *open = Some(std::time::Instant::now());
+                opening
+            };
+            let mut inputs = Vec::with_capacity(5);
+            if opening {
+                inputs.push(vk_input(VK_MENU, false, false));
+            }
+            let back = gesture == G::SwitcherPrevious;
+            if back {
+                inputs.push(vk_input(VK_SHIFT, false, false));
+            }
+            inputs.push(vk_input(VK_TAB, false, false));
+            inputs.push(vk_input(VK_TAB, false, true));
+            if back {
+                inputs.push(vk_input(VK_SHIFT, false, true));
+            }
+            send_inputs(&inputs);
+            if opening {
+                std::thread::spawn(|| {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(500));
+                        let idle = SWITCHER
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some_and(|at| at.elapsed() >= SWITCHER_IDLE);
+                        let open = SWITCHER.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                        if !open {
+                            return;
+                        }
+                        if idle {
+                            close_switcher();
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+        G::SwitcherDone => close_switcher(),
+    }
+}
+
+/// Lets go of Alt if a three-finger swipe holds it: the app picked comes up.
+pub fn close_switcher() {
+    if SWITCHER.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+        send_inputs(&[vk_input(VK_MENU, false, true)]);
+    }
+}
+
+/// Presses `key` with `mods` held, then lets go of all in reverse.
+fn combo(mods: &[VIRTUAL_KEY], key: VIRTUAL_KEY) {
+    let extended = |vk: VIRTUAL_KEY| vk == VK_LWIN || vk == VK_LEFT || vk == VK_RIGHT;
+    let mut inputs = Vec::with_capacity(mods.len() * 2 + 2);
+    for &m in mods {
+        inputs.push(vk_input(m, extended(m), false));
+    }
+    inputs.push(vk_input(key, extended(key), false));
+    inputs.push(vk_input(key, extended(key), true));
+    for &m in mods.iter().rev() {
+        inputs.push(vk_input(m, extended(m), true));
+    }
+    wait_for_last_keystroke(AFTER_KEY);
+    send_inputs(&inputs);
+}
+
+/// Windows 11 (build 22000) or later.
+fn windows_11() -> bool {
+    use windows::{
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+        core::w,
+    };
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(|| {
+        let mut buf = [0u16; 32];
+        let mut len = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: the buffer and its size in bytes are passed together.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+                w!("CurrentBuildNumber"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut len),
+            )
+        };
+        read.is_ok()
+            && String::from_utf16_lossy(&buf)
+                .trim_end_matches('\0')
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|b| b >= 22000)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tap_lands_on_the_screen_shown() {
+        // Two 1920x1080 screens side by side, the second one shown.
+        let desktop = RECT { left: 0, top: 0, right: 3840, bottom: 1080 };
+        let second = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert_eq!(on_desktop(second, desktop, 0.0, 0.0), (32776, 0));
+        assert_eq!(on_desktop(second, desktop, 1.0, 1.0), (65535, 65535));
+        // A screen to the left of the main one starts below zero.
+        let desktop = RECT { left: -1280, top: 0, right: 1920, bottom: 1080 };
+        let left = RECT { left: -1280, top: 0, right: 0, bottom: 1024 };
+        assert_eq!(on_desktop(left, desktop, 0.0, 0.0), (0, 0));
+        let (x, _) = on_desktop(left, desktop, 1.0, 0.5);
+        assert!(x < 65535 * 1280 / 3200 + 1, "still on the left screen: {x}");
+    }
 
     #[test]
     fn each_keystroke_waits_out_the_last_ones_gap() {

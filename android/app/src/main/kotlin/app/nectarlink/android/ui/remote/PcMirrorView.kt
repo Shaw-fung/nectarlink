@@ -12,24 +12,31 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
-import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
@@ -37,51 +44,68 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -89,24 +113,33 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
+import androidx.annotation.DrawableRes
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -123,14 +156,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.currentStateAsState
 import app.nectarlink.android.R
+import app.nectarlink.android.ui.SCREEN_FRAME_RATES
+import app.nectarlink.android.ui.SCREEN_RESOLUTIONS
 import app.nectarlink.android.core.Core
+import app.nectarlink.android.ui.icons.NectarIconSize
+import app.nectarlink.android.ui.icons.NectarIcons
 import app.nectarlink.android.ui.theme.LocalReducedMotion
+import app.nectarlink.android.ui.theme.nectarSwitchColors
 import app.nectarlink.core.MirrorInputEvent
+import app.nectarlink.core.PcDisplay
 import app.nectarlink.core.TouchPhase
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -140,6 +177,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -174,6 +214,9 @@ data class PcZoom(val scale: Float = 1f, val x: Float = 0f, val y: Float = 0f) {
 
 /** What a two-finger touch on the PC's screen turns out to be. */
 private enum class TwoFingerKind { Undecided, Scroll, Zoom }
+
+/** Which control layout full screen picks from the black space beside the picture. */
+enum class FullScreenControlsLayout { Overlay, IconRails, LabelRails }
 
 /**
  * How long a touch waits before pressing on the PC, so a second finger landing
@@ -266,8 +309,33 @@ object PcMirrorMath {
         return mapTouchToNormalized(touchX, touchY, viewport, clampOutside)
     }
 
+    fun appRailWidth(sideMargin: Dp, rightInset: Dp): Dp {
+        val rightMargin = sideMargin - rightInset
+        return when {
+            rightMargin >= ICON_RAIL_WIDTH_DP.dp -> rightMargin.coerceAtMost(RAIL_TILE_MAX_WIDTH)
+            rightMargin >= COMPACT_APP_RAIL_WIDTH -> COMPACT_APP_RAIL_WIDTH
+            else -> 0.dp
+        }
+    }
+
     /** The most the PC's screen zooms in. */
     const val MAX_ZOOM = 5f
+
+    /** Full-screen side rails appear once each side margin reaches this width (dp). */
+    const val MIN_RAIL_WIDTH_DP = 56f
+
+    /** Rails narrower than this show icon tiles instead of text labels. */
+    const val ICON_RAIL_WIDTH_DP = 72f
+
+    /**
+     * Picks the full-screen controls layout from the side margin beside the picture:
+     * overlay row under 56 dp, icon rails from 56 dp up to 72 dp, label rails at 72 dp and up.
+     */
+    fun fullScreenControlsLayout(railWidthDp: Float): FullScreenControlsLayout = when {
+        !railWidthDp.isFinite() || railWidthDp < MIN_RAIL_WIDTH_DP -> FullScreenControlsLayout.Overlay
+        railWidthDp < ICON_RAIL_WIDTH_DP -> FullScreenControlsLayout.IconRails
+        else -> FullScreenControlsLayout.LabelRails
+    }
 
     /** Below this a zoom snaps back to the whole screen. */
     private const val ZOOM_SNAP = 1.03f
@@ -401,17 +469,15 @@ private fun isSystemAutoRotateOn(context: Context): Boolean =
 /**
  * Live PC-to-Phone Reverse Mirroring viewer ("View Your PC").
  * Decodes the PC's low-latency H.264/H.265/AV1 stream onto a single persistent [TextureView]
- * across portrait and immersive landscape full-screen modes, mapping touch, drag,
- * two-finger scroll, right-click, and keyboard input back to the PC.
+ * across portrait and immersive landscape full-screen modes, mapping touch, Mouse pointer,
+ * drag, two-finger scroll, pinch zoom, right-click, and keyboard input back to the PC.
  *
  * With [watch] (Play on phone), it shows what that PC player plays instead, full screen,
  * and sends the PC nothing: a tap calls [onTap].
  *
- * With [touchpadSensitivity], full screen offers a Touchpad switch: the whole
- * screen then works like a laptop's touchpad instead of pointing directly.
+ * [touchpadSensitivity] sets the pointer speed in full-screen Mouse mode (defaults to `1f`).
  */
-/** How wide the space beside the picture has to be to hold the controls. */
-private val MIN_RAIL_WIDTH = 72.dp
+private val COMPACT_APP_RAIL_WIDTH = PcMirrorMath.MIN_RAIL_WIDTH_DP.dp
 
 /** The tallest and shortest a full-screen control gets. */
 private val RAIL_TILE_MAX = 56.dp
@@ -419,7 +485,6 @@ private val RAIL_TILE_MIN = 40.dp
 private val RAIL_TILE_MAX_WIDTH = 132.dp
 private val RAIL_GAP = 6.dp
 private val RAIL_SHAPE = RoundedCornerShape(12.dp)
-
 /**
  * A column of full-screen controls in the space beside the picture. Both
  * columns share one tile size ([tiles] is the longer one's count), so the two
@@ -440,13 +505,14 @@ private fun FullScreenRail(
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
         val vertical = 12.dp
+        val horizontal = if (width < PcMirrorMath.ICON_RAIL_WIDTH_DP.dp) 4.dp else 6.dp
         val fits = (maxHeight - vertical * 2 - RAIL_GAP * (tiles - 1)) / tiles.coerceAtLeast(1)
         val tileHeight = fits.coerceIn(RAIL_TILE_MIN, RAIL_TILE_MAX)
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 6.dp, vertical = vertical),
+                .padding(horizontal = horizontal, vertical = vertical),
             verticalArrangement = Arrangement.spacedBy(RAIL_GAP, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -461,24 +527,81 @@ private fun RailButton(
     height: Dp,
     selected: Boolean = false,
     description: String = label,
+    @DrawableRes iconRes: Int? = null,
+    iconOnly: Boolean = false,
+    floating: Boolean = false,
     onClick: () -> Unit,
 ) {
-    RailTile(height = height, selected = selected, description = description, onClick = onClick) {
-        // One word stays whole on one line and shrinks to fit; two words may
-        // take two lines, broken between them.
-        val words = label.trim().split(' ').count { it.isNotEmpty() }
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            textAlign = TextAlign.Center,
-            maxLines = if (words > 1) 2 else 1,
-            softWrap = words > 1,
-            autoSize = TextAutoSize.StepBased(
-                minFontSize = 9.sp,
-                maxFontSize = MaterialTheme.typography.labelLarge.fontSize,
-                stepSize = 0.5.sp,
-            ),
-        )
+    RailTile(height = height, selected = selected, description = description, onClick = onClick, floating = floating) {
+        if (iconOnly && iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                modifier = Modifier.size(NectarIconSize.Md),
+            )
+        } else {
+            // One word stays whole on one line and shrinks to fit; two words may
+            // take two lines, broken between them.
+            val words = label.trim().split(' ').count { it.isNotEmpty() }
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                textAlign = TextAlign.Center,
+                maxLines = if (words > 1) 2 else 1,
+                softWrap = words > 1,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 9.sp,
+                    maxFontSize = MaterialTheme.typography.labelLarge.fontSize,
+                    stepSize = 0.5.sp,
+                ),
+            )
+        }
+    }
+}
+
+/** Small top-edge handle that reveals the full-screen overlay controls without covering the taskbar. */
+@Composable
+private fun OverlayHandle(
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        contentAlignment = Alignment.TopCenter,
+        modifier = modifier
+            .size(width = 64.dp, height = 48.dp)
+            .clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description }
+            .padding(top = 6.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .background(Color.Black.copy(alpha = 0.40f), RoundedCornerShape(percent = 50))
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 36.dp, height = 5.dp)
+                    .background(Color.White.copy(alpha = 0.50f), RoundedCornerShape(percent = 50)),
+            )
+        }
+    }
+}
+
+/** A key in the full-screen overlay row: white text, its own description for TalkBack. */
+@Composable
+private fun OverlayKey(label: String, description: String = label, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        modifier = Modifier
+            .height(36.dp)
+            .semantics { contentDescription = description },
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
     }
 }
 
@@ -501,14 +624,24 @@ private fun RailTile(
     selected: Boolean,
     description: String,
     onClick: () -> Unit,
+    emphasizeSelection: Boolean = false,
+    floating: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     Surface(
         onClick = onClick,
         shape = RAIL_SHAPE,
-        // Selected reads like the bar's tonal Enter button: light on the black.
-        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.White.copy(alpha = 0.08f),
-        contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else Color.White,
+        color = when {
+            !selected && floating -> Color(0xCC14161B)
+            !selected -> Color.White.copy(alpha = 0.08f)
+            emphasizeSelection -> Color.White
+            else -> MaterialTheme.colorScheme.secondaryContainer
+        },
+        contentColor = when {
+            !selected -> Color.White
+            emphasizeSelection -> Color.Black
+            else -> MaterialTheme.colorScheme.onSecondaryContainer
+        },
         modifier = Modifier
             // A wide black margin (a tablet, a narrow PC screen) doesn't stretch them into slabs.
             .widthIn(max = RAIL_TILE_MAX_WIDTH)
@@ -519,12 +652,13 @@ private fun RailTile(
                 this.selected = selected
             },
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
             content()
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PcMirrorView(
     pcId: String,
@@ -534,11 +668,23 @@ fun PcMirrorView(
     isFullScreen: Boolean = false,
     onFullScreenChange: (Boolean) -> Unit = {},
     watch: String? = null,
+    window: String? = null,
+    selectedDisplay: Int? = null,
+    onDisplayChange: (Int) -> Unit = {},
+    onChooseSource: (() -> Unit)? = null,
+    sourceSelectionTick: Int = 0,
     onTap: () -> Unit = {},
     touchpadSensitivity: Float? = null,
     onStatus: (Core.RemoteAccess) -> Unit = {},
+    resolution: Int = if (watch != null) 1080 else 720,
+    frameRate: Int = 30,
+    onStreamQuality: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    // Only what this view uses of the PC, so other state changes don't recompose it.
+    val pcInfo by remember(core, pcId) {
+        core.state.map { PcViewInfo.of(it.device(pcId)) }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(remember(core, pcId) { PcViewInfo.of(core.state.value.device(pcId)) })
     val view = LocalView.current
     val configuration = LocalConfiguration.current
     val reducedMotion = LocalReducedMotion.current
@@ -546,23 +692,181 @@ fun PcMirrorView(
     val keyboardFocusRequester = remember { FocusRequester() }
 
     val mirrorConfig by core.pcMirrorConfig.collectAsStateWithLifecycle()
+    val failedPc by core.pcMirrorCaptureFailed.collectAsStateWithLifecycle()
+    val captureFailed = failedPc == pcId
+    val chooseAfterFailure = onChooseSource
     val activeConfig = mirrorConfig?.takeIf { it.pcId == pcId }
     val effectiveCodec = activeConfig?.codec ?: "h264"
 
-    // Video looks its best at 1080p; the PC's desktop starts at 720p.
-    var highQuality by rememberSaveable { mutableStateOf(watch != null) }
+    // Sound on phone: the PC's sound with its screen, from a PC that sends it.
+    val pcSendsSound = pcInfo.sendsSound
+    val soundOffered = PcViewerSound.offered(watching = watch != null || window != null, pcSends = pcSendsSound)
+    var soundOn by remember { mutableStateOf(PcViewerSound.isOn(context)) }
+    val withSound = PcViewerSound.asks(soundOn, watching = watch != null || window != null, pcSends = pcSendsSound)
+    val controlsEnabled = watch == null && window == null
+    val inlineWindow = window != null && !isFullScreen
     var showKeyboardBar by rememberSaveable { mutableStateOf(false) }
-    // Full screen only: the screen moves the pointer like a touchpad, for precision.
-    var touchpadMode by rememberSaveable { mutableStateOf(false) }
-    val touchpadActive = isFullScreen && touchpadMode && touchpadSensitivity != null && watch == null
+    // Full screen only: Touch (direct taps) or Mouse (pointer ring dragged like a touchpad).
+    // Pauses back to Touch when leaving full screen for portrait.
+    var controlMode by remember(pcId) { mutableStateOf(PcControlModePrefs.get(context, pcId)) }
+    val mouseActive = isFullScreen && controlMode == PcControlMode.Mouse && controlsEnabled
+    val mouseSensitivity = touchpadSensitivity ?: 1f
     var typed by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
-    // Pinched in on the PC's screen. Touchpad mode moves the PC's own pointer,
-    // so it shows the whole screen.
-    var zoom by remember(pcId) { mutableStateOf(PcZoom()) }
-    LaunchedEffect(touchpadActive) { if (touchpadActive) zoom = PcZoom() }
+    LaunchedEffect(window, sourceSelectionTick) {
+        showKeyboardBar = false
+        typed = TextFieldValue("")
+    }
+    // Pinch zoom belongs to the selected source.
+    var zoom by remember(pcId, window, sourceSelectionTick, inlineWindow) { mutableStateOf(PcZoom()) }
+    var appZoomEnabled by remember(pcId, window, sourceSelectionTick, isFullScreen) { mutableStateOf(false) }
+
+    var viewingSession by remember(core, pcId, watch) { mutableStateOf<Any?>(null) }
+    var asked by remember(core, pcId, watch) { mutableStateOf(false) }
+    fun stopViewing() {
+        viewingSession = null
+        if (asked) {
+            asked = false
+            android.util.Log.i("PcMirrorView", "stopPcMirror")
+            core.stopPcMirror(pcId)
+        }
+    }
+    if (watch == null) {
+        // Stop on the lifecycle event, even when the view cannot recompose in the background.
+        LifecycleStartEffect(core, pcId) {
+            viewingSession = Any()
+            onStopOrDispose { stopViewing() }
+        }
+    } else {
+        // Play on phone keeps its sound when the activity goes into the background.
+        DisposableEffect(core, pcId, watch) {
+            viewingSession = Any()
+            onDispose { stopViewing() }
+        }
+    }
+    val session = viewingSession
+    val canView = session != null && (watch != null || pcInfo.online)
+    var requestTick by remember(pcId) { mutableIntStateOf(0) }
+    val attempt = remember(core, pcId, watch, session, canView, requestTick, sourceSelectionTick) { Any() }
     var surface by remember { mutableStateOf<Surface?>(null) }
-    var hasRenderedFrame by remember(pcId) { mutableStateOf(false) }
+    var hasRenderedFrame by remember(attempt) { mutableStateOf(false) }
+    var initialRequestFinished by remember(attempt) { mutableStateOf(false) }
     var reconnectTick by remember { mutableIntStateOf(0) }
+    // Portal IDs are scoped to the current grant, not to the Activity or the PC.
+    var displays by remember(attempt) { mutableStateOf<List<PcDisplay>>(emptyList()) }
+    var display by remember(attempt) { mutableStateOf(selectedDisplay) }
+    LaunchedEffect(attempt, hasRenderedFrame, captureFailed) {
+        if (canView && controlsEnabled && hasRenderedFrame && !captureFailed && displays.isEmpty()) {
+            val available = core.pcDisplays(pcId)
+            ensureActive()
+            if (viewingSession === session && available != null) displays = available
+        }
+    }
+    // The screen that streams. With none asked for, that's the PC's main one.
+    val screenIndex = ScreenSwipeMath.currentIndex(displays, display, { it.id.toInt() }, { it.primary })
+    val currentScreenIndex by rememberUpdatedState(screenIndex)
+    val showScreens = canView && controlsEnabled && !captureFailed && displays.size > 1
+    // Each switch to another screen is one generation: the request and the decoder
+    // restart together for it, in whichever order their effects run.
+    var streamGen by remember(attempt) { mutableIntStateOf(0) }
+    // The generation whose first frame is on the video.
+    var renderedGen by remember(attempt) { mutableIntStateOf(-1) }
+    // Packets from before a switch show the old screen: the decoder drops them.
+    var streamGate by remember(attempt) { mutableStateOf(StreamGate()) }
+    val startedGen = remember(attempt) { intArrayOf(0) }
+    fun switchStep(index: Int) {
+        val screen = displays.getOrNull(index) ?: return
+        if (viewingSession !== session) return
+        // Any format from here on: the PC stops the capture of an earlier switch
+        // that may never have sent one.
+        streamGate = StreamGate(gen = streamGen + 1, since = core.pcMirrorConfigSeq(), display = screen.id.toInt())
+        display = screen.id.toInt()
+        onDisplayChange(screen.id.toInt())
+        streamGen++
+        zoom = PcZoom()
+    }
+    val swipeScope = rememberCoroutineScope()
+    val swipe = remember { ScreenSwipeState(swipeScope) }
+    val pressRef = remember { PressRef() }
+    // Mouse mode pointer (0..1 on the PC screen) and last Touch tap on this screen.
+    // Reset to centre on a new viewing session or screen switch.
+    var pointerPos by remember(attempt) { mutableStateOf(PointerPos()) }
+    var lastTouchPos by remember(attempt) { mutableStateOf<PointerPos?>(null) }
+    var mouseHolding by remember(attempt) { mutableStateOf(false) }
+    var showMouseHint by remember { mutableStateOf(false) }
+
+    fun toggleControlMode() {
+        val next = if (controlMode == PcControlMode.Mouse) PcControlMode.Touch else PcControlMode.Mouse
+        if (next == PcControlMode.Mouse) {
+            pointerPos = MouseModeMath.clampPointerToVisible(MouseModeMath.initialPointer(lastTouchPos), zoom)
+        }
+        controlMode = next
+        PcControlModePrefs.set(context, pcId, next)
+    }
+
+    // The picture shows another screen's card until its first frame: a click
+    // now would land on the screen it switched away from.
+    fun leftClick() {
+        if (!controlsEnabled || !hasRenderedFrame || captureFailed || swipe.awaitingFrame) return
+        val p = pointerPos
+        core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.DOWN, p.x, p.y))
+        core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.UP, p.x, p.y))
+    }
+
+    fun rightClick(status: ((Core.RemoteAccess) -> Unit)? = null) {
+        if (!controlsEnabled || !hasRenderedFrame || captureFailed || swipe.awaitingFrame) return
+        if (mouseActive) {
+            val p = pointerPos
+            core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.MOVE, p.x, p.y))
+        }
+        core.remoteButton(pcId, "right", "click", status)
+    }
+
+    LaunchedEffect(mouseActive) {
+        if (mouseActive) {
+            if (PcControlModePrefs.takeMouseHint(context)) {
+                showMouseHint = true
+            }
+        } else {
+            mouseHolding = false
+            showMouseHint = false
+        }
+    }
+    LaunchedEffect(showMouseHint) {
+        if (showMouseHint) {
+            delay(5_000L)
+            showMouseHint = false
+        }
+    }
+    LaunchedEffect(mouseActive, attempt, hasRenderedFrame, captureFailed) {
+        if (mouseActive && hasRenderedFrame && !captureFailed && !swipe.awaitingFrame) {
+            core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.MOVE, pointerPos.x, pointerPos.y))
+        }
+    }
+    SideEffect {
+        swipe.count = if (showScreens) displays.size else 0
+        swipe.reduced = reducedMotion
+    }
+    LaunchedEffect(attempt) { swipe.reset(currentScreenIndex) }
+    LaunchedEffect(screenIndex, displays.size) { swipe.follow(screenIndex) }
+    // Quick swipes in a row ask for where they end, once. A swipe under way may go on further.
+    LaunchedEffect(swipe.anchor, swipe.awaitingFrame, swipe.dragging) {
+        if (!swipe.awaitingFrame || swipe.dragging) return@LaunchedEffect
+        delay(ScreenSwipeMath.SWITCH_DEBOUNCE_MS)
+        ScreenSwipeMath.switchRequest(swipe.anchor, currentScreenIndex)?.let { switchStep(it) }
+    }
+    // The screen shown is the one streaming, and its first frame is here.
+    LaunchedEffect(swipe.awaitingFrame, swipe.anchor, screenIndex, renderedGen, streamGen) {
+        if (swipe.awaitingFrame && swipe.anchor == screenIndex && renderedGen == streamGen) {
+            swipe.frameArrived()
+        }
+    }
+    val nextScreen = {
+        if (showScreens && viewingSession === session) {
+            swipe.cycle()
+            // The first tap teaches the three-finger swipe (works in both Touch and Mouse modes).
+            if (ScreenSwipeTips.takeButtonHint(context)) swipe.showHint()
+        }
+    }
 
     // Full-screen overlay & auto-rotate state
     var overlayVisible by remember { mutableStateOf(true) }
@@ -571,6 +875,22 @@ fun PcMirrorView(
     var sawPhysicalLandscapeSinceEnter by rememberSaveable { mutableStateOf(false) }
     var suppressAutoEnterInLandscape by rememberSaveable { mutableStateOf(false) }
     var autoRotateEnabled by remember { mutableStateOf(isSystemAutoRotateOn(context)) }
+    val accessibilityManager = remember(context) {
+        context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    }
+    var touchExplorationEnabled by remember(accessibilityManager) {
+        mutableStateOf(accessibilityManager?.isTouchExplorationEnabled == true)
+    }
+    DisposableEffect(accessibilityManager) {
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+            touchExplorationEnabled = enabled
+        }
+        accessibilityManager?.addTouchExplorationStateChangeListener(listener)
+        touchExplorationEnabled = accessibilityManager?.isTouchExplorationEnabled == true
+        onDispose {
+            accessibilityManager?.removeTouchExplorationStateChangeListener(listener)
+        }
+    }
 
     val currentIsFullScreen by rememberUpdatedState(isFullScreen)
     val currentOnFullScreenChange by rememberUpdatedState(onFullScreenChange)
@@ -602,7 +922,11 @@ fun PcMirrorView(
     }
 
     BackHandler(enabled = isFullScreen) {
-        exitFullScreen(fromManualCollapse = true)
+        if (showKeyboardBar) {
+            showKeyboardBar = false
+        } else {
+            exitFullScreen(fromManualCollapse = true)
+        }
     }
 
     // Observe Settings.System.ACCELEROMETER_ROTATION changes in real time.
@@ -626,7 +950,7 @@ fun PcMirrorView(
 
     // Listen to physical orientation via OrientationEventListener so auto-rotate into and out of
     // full-screen works even while requestedOrientation is locked to SENSOR_LANDSCAPE.
-    DisposableEffect(context) {
+    DisposableEffect(context, controlsEnabled) {
         val listener = object : OrientationEventListener(context) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
@@ -668,7 +992,7 @@ fun PcMirrorView(
             }
         }
         // Watching stays full screen, however the phone is held.
-        if (watch == null && listener.canDetectOrientation()) {
+        if (controlsEnabled && listener.canDetectOrientation()) {
             listener.enable()
         }
         onDispose {
@@ -678,8 +1002,8 @@ fun PcMirrorView(
 
     // Also follow configuration orientation changes when system auto-rotate is enabled
     // (for example, emulator window rotation).
-    LaunchedEffect(configuration.orientation, autoRotateEnabled) {
-        if (!autoRotateEnabled || watch != null) return@LaunchedEffect
+    LaunchedEffect(configuration.orientation, autoRotateEnabled, controlsEnabled) {
+        if (!autoRotateEnabled || !controlsEnabled) return@LaunchedEffect
         if (
             configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
             !isFullScreen &&
@@ -697,13 +1021,11 @@ fun PcMirrorView(
 
     var appliedFullScreen by remember { mutableStateOf(false) }
 
-    // Apply orientation, keep-screen-on, and immersive system bars for full-screen vs portrait.
-    LaunchedEffect(isFullScreen, autoRotateEnabled, suppressAutoEnterInLandscape, view) {
+    // Apply orientation and immersive system bars for full-screen vs portrait.
+    LaunchedEffect(isFullScreen, window, autoRotateEnabled, suppressAutoEnterInLandscape, view) {
         val activity = context as? Activity ?: return@LaunchedEffect
-        val window = activity.window ?: return@LaunchedEffect
-        val controller = WindowCompat.getInsetsController(window, view)
-        view.keepScreenOn = true
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val activityWindow = activity.window ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(activityWindow, view)
 
         if (isFullScreen) {
             appliedFullScreen = true
@@ -713,13 +1035,17 @@ fun PcMirrorView(
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else if (appliedFullScreen) {
             controller.show(WindowInsetsCompat.Type.systemBars())
-            activity.requestedOrientation = if (!autoRotateEnabled || suppressAutoEnterInLandscape) {
+            activity.requestedOrientation = if (window == null && (!autoRotateEnabled || suppressAutoEnterInLandscape)) {
                 ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             } else {
                 initialRequestedOrientation
             }
         }
     }
+
+    // On while the PC's screen is showing here. It used to set the window's flag and
+    // never clear it, so the phone stopped sleeping anywhere in the app afterwards.
+    app.nectarlink.android.ui.KeepScreenOn(hasRenderedFrame || swipe.awaitingFrame)
 
     // Restore previous requestedOrientation and system bars when leaving PcMirrorView.
     DisposableEffect(view) {
@@ -734,17 +1060,20 @@ fun PcMirrorView(
         }
     }
 
-    // Auto-fade the full-screen slim overlay 3 seconds after the last tap or action.
-    LaunchedEffect(isFullScreen, overlayVisible, overlayRevealTick) {
-        if (isFullScreen && overlayVisible) {
+    // Auto-fade the full-screen slim overlay 3 seconds after the last action on the bar.
+    // Under TalkBack, keep the row shown so every button stays reachable.
+    LaunchedEffect(isFullScreen, overlayVisible, overlayRevealTick, touchExplorationEnabled) {
+        if (isFullScreen && touchExplorationEnabled) {
+            overlayVisible = true
+        } else if (isFullScreen && overlayVisible) {
             delay(3_000L)
             overlayVisible = false
         }
     }
 
     // Focus the text field and open the IME when the keyboard bar is toggled on.
-    LaunchedEffect(showKeyboardBar) {
-        if (showKeyboardBar) {
+    LaunchedEffect(showKeyboardBar, controlsEnabled, captureFailed) {
+        if (controlsEnabled && !captureFailed && showKeyboardBar) {
             runCatching { keyboardFocusRequester.requestFocus() }
             keyboardController?.show()
         } else {
@@ -752,37 +1081,64 @@ fun PcMirrorView(
         }
     }
 
-    val maxSize = if (highQuality) 1920 else 1280
-    val bitrate = if (highQuality) 8_000_000 else 4_000_000
-
-    // Nobody's watching once the phone is on something else or its screen is off, and video
-    // costs the PC its CPU and the phone its data. Play on phone keeps going: its sound does.
-    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val showing = watch != null || lifecycleState.isAtLeast(Lifecycle.State.STARTED)
-    var asked by remember(pcId) { mutableStateOf(false) }
-
-    LaunchedEffect(pcId, maxSize, bitrate, showing) {
-        hasRenderedFrame = false
-        if (!showing) {
-            if (asked) {
-                android.util.Log.i("PcMirrorView", "stopPcMirror, not on screen")
-                core.stopPcMirror(pcId)
-                asked = false
-            }
-            return@LaunchedEffect
+    // In full screen, closing the phone's keyboard (via Back or its hide key) closes the
+    // keys row too so the picture gets its room back immediately.
+    val imeVisible = WindowInsets.isImeVisible
+    var sawImeOpenForBar by remember { mutableStateOf(false) }
+    LaunchedEffect(showKeyboardBar, isFullScreen, imeVisible) {
+        if (!showKeyboardBar || !isFullScreen) {
+            sawImeOpenForBar = false
+        } else if (imeVisible) {
+            sawImeOpenForBar = true
+        } else if (sawImeOpenForBar) {
+            sawImeOpenForBar = false
+            showKeyboardBar = false
         }
-        asked = true
-        android.util.Log.i(
-            "PcMirrorView",
-            "startPcMirror maxSize=$maxSize fps=30 bitrate=$bitrate",
-        )
-        core.startPcMirror(pcId, maxSize = maxSize, fps = 30, bitrate = bitrate, watch = watch)
     }
 
-    DisposableEffect(pcId) {
-        onDispose {
-            android.util.Log.i("PcMirrorView", "stopPcMirror")
-            core.stopPcMirror(pcId)
+    val maxSize = when (resolution) {
+        480 -> 854
+        1080 -> 1920
+        else -> 1280
+    }
+    val baseBitrate = when (resolution) {
+        480 -> 2_000_000
+        1080 -> 8_000_000
+        else -> 4_000_000
+    }
+    val bitrate = if (frameRate > 30) baseBitrate * 3 / 2 else baseBitrate
+
+    LaunchedEffect(attempt, maxSize, frameRate, bitrate, streamGen, withSound) {
+        if (!canView || viewingSession !== session) return@LaunchedEffect
+        val initialRequest = !initialRequestFinished
+        if (!initialRequest && captureFailed) return@LaunchedEffect
+        // Another screen: the old one's cached frame and format don't belong to it.
+        val switching = streamGen != startedGen[0]
+        startedGen[0] = streamGen
+        if (!switching) {
+            streamGate = StreamGate(gen = streamGen, since = core.pcMirrorConfigSeq(), display = display)
+        }
+        hasRenderedFrame = false
+        android.util.Log.i(
+            "PcMirrorView",
+            "startPcMirror maxSize=$maxSize fps=$frameRate bitrate=$bitrate sound=$withSound",
+        )
+        val request = core.startPcMirror(
+            pcId,
+            maxSize = maxSize,
+            fps = frameRate,
+            bitrate = bitrate,
+            watch = watch,
+            display = display,
+            clearCachedVideo = true,
+            sound = withSound,
+            window = window,
+        ) ?: return@LaunchedEffect
+        asked = true
+        if (initialRequest) {
+            // Let the queued request clear the old video cache before starting the decoder.
+            request.join()
+            initialRequestFinished = true
         }
     }
 
@@ -792,14 +1148,24 @@ fun PcMirrorView(
     // Hardware MediaCodec decode loop bound to the current Surface and normalized codec.
     // Resolution and orientation changes keep the same Surface and MediaCodec instance.
     LaunchedEffect(
-        pcId,
+        attempt,
         surface,
         effectiveCodec,
         useSoftwareDecoder,
         reconnectTick,
+        streamGen,
+        streamGate,
+        captureFailed,
+        initialRequestFinished,
     ) {
+        if (!canView || !initialRequestFinished || captureFailed) return@LaunchedEffect
         val targetSurface = surface?.takeIf { it.isValid } ?: return@LaunchedEffect
         hasRenderedFrame = false
+        val gen = streamGen
+        // After a switch, only the new screen's packets, starting at a keyframe.
+        val gate = streamGate.takeIf { it.gen == gen }
+        val since = gate?.since ?: -1L
+        val wantedDisplay = gate?.display
         val width = (activeConfig?.width ?: 1280).coerceAtLeast(64)
         val height = (activeConfig?.height ?: 720).coerceAtLeast(64)
         val mime = when (effectiveCodec) {
@@ -849,9 +1215,10 @@ fun PcMirrorView(
                         }
                     }
 
+                    // One for the whole stream: it's only touched under codecLock.
+                    val bufferInfo = MediaCodec.BufferInfo()
                     fun drainOutputs(renderedLocal: java.util.concurrent.atomic.AtomicBoolean): Boolean {
                         var newlyRendered = false
-                        val bufferInfo = MediaCodec.BufferInfo()
                         synchronized(codecLock) {
                             while (targetSurface.isValid) {
                                 val outIdx = created.dequeueOutputBuffer(bufferInfo, 0L)
@@ -893,14 +1260,38 @@ fun PcMirrorView(
                         return drainOutputs(renderedLocal)
                     }
 
+                    val gateStart = SystemClock.uptimeMillis()
+                    var needKeyframe = since >= 0
+                    var askedKeyframe = false
+                    fun admit(packet: Core.PcMirrorPacket): Boolean {
+                        val waited = SystemClock.uptimeMillis() - gateStart
+                        if (!ScreenSwipeMath.freshPacket(packet.configSeq, since, waited, packet.display, wantedDisplay)) {
+                            return false
+                        }
+                        if (needKeyframe) {
+                            if (!packet.keyframe) {
+                                if (!askedKeyframe) {
+                                    askedKeyframe = true
+                                    core.requestPcMirrorKeyframe(pcId)
+                                }
+                                return false
+                            }
+                            needKeyframe = false
+                        }
+                        return true
+                    }
+
+                    suspend fun markRendered() = withContext(Dispatchers.Main) {
+                        hasRenderedFrame = true
+                        renderedGen = gen
+                    }
+
                     coroutineScope {
                         val renderedLocal = java.util.concurrent.atomic.AtomicBoolean(false)
                         // Periodic output drainer so static PC screens render even when no new packet arrives.
                         val drainJob = launch {
                             while (isActive && targetSurface.isValid) {
-                                if (drainOutputs(renderedLocal)) {
-                                    withContext(Dispatchers.Main) { hasRenderedFrame = true }
-                                }
+                                if (drainOutputs(renderedLocal)) markRendered()
                                 delay(12L)
                             }
                         }
@@ -915,17 +1306,14 @@ fun PcMirrorView(
                         }
 
                         try {
-                            core.latestPcMirrorKeyframe(pcId)?.let { cached ->
-                                if (targetSurface.isValid && queuePacket(cached, renderedLocal)) {
-                                    withContext(Dispatchers.Main) { hasRenderedFrame = true }
+                            // The last keyframe first, once subscribed, so none is missed in between.
+                            core.pcMirrorPackets
+                                .onSubscription { core.latestPcMirrorKeyframe(pcId)?.let { emit(it) } }
+                                .collect { packet ->
+                                    if (packet.pcId != pcId || !targetSurface.isValid) return@collect
+                                    if (!admit(packet)) return@collect
+                                    if (queuePacket(packet, renderedLocal)) markRendered()
                                 }
-                            }
-                            core.pcMirrorPackets.collect { packet ->
-                                if (packet.pcId != pcId || !targetSurface.isValid) return@collect
-                                if (queuePacket(packet, renderedLocal)) {
-                                    withContext(Dispatchers.Main) { hasRenderedFrame = true }
-                                }
-                            }
                         } finally {
                             watchdogJob.cancel()
                             drainJob.cancel()
@@ -951,33 +1339,136 @@ fun PcMirrorView(
         }
     }
 
-    val aspect = remember(activeConfig?.width, activeConfig?.height) {
-        val w = activeConfig?.width ?: 16
-        val h = activeConfig?.height ?: 9
-        if (w > 0 && h > 0) w.toFloat() / h.toFloat() else 16f / 9f
+    fun screenAspect(index: Int): Float? = displays.getOrNull(index)?.let {
+        if (it.width > 0u && it.height > 0u) it.width.toFloat() / it.height.toFloat() else null
     }
+    // The stream's shape; before its format comes, the screen's own.
+    val streamAspect = activeConfig?.takeIf { it.width > 0 && it.height > 0 }
+        ?.let { it.width.toFloat() / it.height.toFloat() }
+        ?: screenAspect(screenIndex)
+        ?: (16f / 9f)
+    // A new screen's picture grows from its card's shape to its real one.
+    val shownAspect = remember { Animatable(streamAspect) }
+    LaunchedEffect(streamAspect, swipe.awaitingFrame, swipe.anchor) {
+        if (swipe.awaitingFrame) {
+            shownAspect.snapTo(screenAspect(swipe.anchor) ?: streamAspect)
+        } else if (swipe.takeBoundsAnimation() && !reducedMotion && abs(shownAspect.value - streamAspect) > 0.001f) {
+            shownAspect.animateTo(streamAspect, tween(ScreenSwipeMath.BOUNDS_MS, easing = FastOutSlowInEasing))
+        } else {
+            shownAspect.snapTo(streamAspect)
+        }
+    }
+    // The picture's shape: the card's while a new screen is on its way.
+    val aspect = if (swipe.awaitingFrame) screenAspect(swipe.anchor) ?: streamAspect else shownAspect.value
     val currentAspect by rememberUpdatedState(aspect)
 
-    // The black space beside the picture, where full screen puts its controls.
+    // Full viewer size (before IME padding) sets stable rail widths; viewportSize is the video box.
+    var fullAreaSize by remember { mutableStateOf(IntSize.Zero) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    // A drag doesn't survive turning the phone; a move jumps to its end.
+    LaunchedEffect(viewportSize) { swipe.sizeChanged() }
+    val localDensity = LocalDensity.current
+    val textureRef = remember { TextureRef() }
+    fun pageAspect(index: Int): Float {
+        val snap = swipe.snapshot
+        return when {
+            snap != null && snap.index == index -> snap.aspect
+            index == swipe.anchor -> aspect
+            else -> screenAspect(index) ?: streamAspect
+        }
+    }
+    fun pageWidth(index: Int): Float = PcMirrorMath.computeVideoViewport(
+        viewportSize.width.toFloat(),
+        viewportSize.height.toFloat(),
+        pageAspect(index),
+    ).width
+    SideEffect {
+        swipe.density = localDensity.density
+        swipe.gapPx = with(localDensity) { ScreenSwipeMath.GAP_DP.dp.toPx() }
+        swipe.widthPx = pageWidth(swipe.anchor).coerceAtLeast(viewportSize.width / 3f).coerceAtLeast(1f)
+        swipe.pageWidth = ::pageWidth
+        swipe.onCommit = {
+            // A press held on the old screen lets go; the new screen opens whole and centred.
+            pressRef.press?.cut()
+            zoom = PcZoom()
+            lastTouchPos = null
+            pointerPos = PointerPos()
+        }
+        swipe.onCrossed = {
+            view.performHapticFeedback(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
+                } else {
+                    HapticFeedbackConstants.CLOCK_TICK
+                },
+            )
+        }
+        swipe.snapshotLive = snapshot@{
+            val texture = textureRef.view ?: return@snapshot null
+            if (!hasRenderedFrame || !texture.isAvailable || texture.width < 2 || texture.height < 2) {
+                return@snapshot null
+            }
+            val bitmap = runCatching { texture.getBitmap(texture.width / 2, texture.height / 2) }.getOrNull()
+                ?: return@snapshot null
+            PageSnapshot(swipe.anchor, bitmap.asImageBitmap(), aspect, zoom)
+        }
+    }
+    // The first time a PC with several screens shows here, the pill says how to swipe.
+    LaunchedEffect(showScreens, hasRenderedFrame) {
+        if (showScreens && hasRenderedFrame && !swipe.busy &&
+            ScreenSwipeTips.takeSwipeHint(context)
+        ) {
+            swipe.showHint()
+        }
+    }
     val railWidth = with(LocalDensity.current) {
-        if (viewportSize.width <= 0 || viewportSize.height <= 0) {
+        if (fullAreaSize.width <= 0 || fullAreaSize.height <= 0) {
             0.dp
         } else {
             PcMirrorMath.computeVideoViewport(
-                viewportSize.width.toFloat(),
-                viewportSize.height.toFloat(),
+                fullAreaSize.width.toFloat(),
+                fullAreaSize.height.toFloat(),
                 aspect,
             ).left.toDp()
         }
     }
-    val useRails = isFullScreen && watch == null && railWidth >= MIN_RAIL_WIDTH
-    val viewportDescription = stringResource(R.string.pc_mirror_viewport_desc, pcName)
+    val controlsLayout = if (isFullScreen && controlsEnabled && !captureFailed) {
+        PcMirrorMath.fullScreenControlsLayout(railWidth.value)
+    } else {
+        FullScreenControlsLayout.Overlay
+    }
+    val useRails = isFullScreen && controlsEnabled && !captureFailed && controlsLayout != FullScreenControlsLayout.Overlay
+    val compactRail = controlsLayout == FullScreenControlsLayout.IconRails
+    val viewportDescription = stringResource(
+        if (mouseActive) R.string.pc_mirror_viewport_desc_mouse else R.string.pc_mirror_viewport_desc,
+        pcName,
+    )
+    val appFullScreen = window != null && watch == null && isFullScreen
+    val safeDrawing = WindowInsets.safeDrawing
+    val layoutDirection = LocalLayoutDirection.current
+    val rightInset = with(LocalDensity.current) { safeDrawing.getRight(this, layoutDirection).toDp() }
+    val appRailWidth = PcMirrorMath.appRailWidth(railWidth, rightInset)
+    val appHasSideControls = appFullScreen && appRailWidth > 0.dp
+    val appVideoPadding = appRailWidth + rightInset
+    fun toggleAppZoom() {
+        appZoomEnabled = !appZoomEnabled
+        if (!appZoomEnabled) zoom = PcZoom()
+        bumpOverlay()
+    }
+    val appZoomLabel = stringResource(R.string.pc_mirror_zoom)
     val fullScreenLabel = stringResource(R.string.pc_mirror_fullscreen)
     val exitFullScreenLabel = stringResource(R.string.pc_mirror_exit_fullscreen)
+    val showControlsLabel = stringResource(R.string.pc_mirror_show_controls)
+    val modeLabel = stringResource(
+        if (mouseActive) R.string.pc_mirror_mode_mouse else R.string.pc_mirror_mode_touch,
+    )
+    val modeDescription = stringResource(
+        if (mouseActive) R.string.pc_mirror_mode_mouse_desc else R.string.pc_mirror_mode_touch_desc,
+    )
+    val mouseHintText = stringResource(R.string.pc_mirror_mouse_hint)
+    val leftClickLabel = stringResource(R.string.pc_mirror_left_click)
     val rightClickLabel = stringResource(R.string.pc_mirror_right_click)
     val taskViewLabel = stringResource(R.string.pc_mirror_task_view)
-    val touchpadLabel = stringResource(R.string.remote_mode_touchpad)
     val escLabel = stringResource(R.string.remote_key_esc)
     val escDescription = stringResource(R.string.remote_key_esc_desc)
     val copyLabel = stringResource(R.string.remote_key_copy)
@@ -987,278 +1478,454 @@ fun PcMirrorView(
     val keyboardLabel = stringResource(
         if (showKeyboardBar) R.string.pc_mirror_hide_keyboard else R.string.pc_mirror_keyboard,
     )
-    val qualityShortLabel = stringResource(
-        if (highQuality) R.string.pc_mirror_quality_1080p else R.string.pc_mirror_quality_720p,
-    )
-    val qualityA11yLabel = stringResource(R.string.pc_mirror_quality_desc, qualityShortLabel)
+    val qualityShortLabel = pcMirrorResolutionLabel(resolution)
+    val qualityLabel = pcMirrorQualityLabel(resolution, frameRate)
+    val qualityA11yLabel = stringResource(R.string.pc_mirror_quality_desc, qualityLabel)
+    // The screen on show, or on its way after a swipe.
+    val shownScreen = if (showScreens) swipe.anchor.coerceIn(0, displays.size - 1) else screenIndex
+    val screenLabel = stringResource(R.string.pc_mirror_screen, shownScreen + 1)
+    val screenA11yLabel = stringResource(R.string.pc_mirror_screen_desc, shownScreen + 1, displays.size)
+    val canUseVideo = canView && hasRenderedFrame && !captureFailed
+    val currentCanZoom by rememberUpdatedState(canUseVideo)
+    val canSendInput = controlsEnabled && canUseVideo && !swipe.awaitingFrame
+    val currentCanSendInput by rememberUpdatedState(canSendInput)
 
-    // Unified Column so AndroidView(TextureView) stays in the exact same composition slot
-    // across portrait and full-screen landscape transitions.
-    Column(
+    // Unified Box -> Row -> Column so AndroidView(TextureView) stays in the exact same
+    // composition slot across portrait, overlay full-screen, and rail full-screen transitions,
+    // while keeping full-screen side rails at full height beside the video and keys row.
+    val railTiles = maxOf(if (mouseActive) 7 else 6, if (showScreens) 6 else 5)
+    Box(
         modifier = modifier
-            .fillMaxSize()
-            .then(
-                if (isFullScreen) {
-                    Modifier
-                        .background(Color.Black)
-                        .imePadding()
-                } else {
-                    Modifier
-                },
-            ),
-        verticalArrangement = Arrangement.spacedBy(if (isFullScreen) 0.dp else 10.dp),
+            .then(if (inlineWindow) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
+            .then(if (isFullScreen) Modifier.background(Color.Black) else Modifier)
+            .onSizeChanged { fullAreaSize = it }
+            .then(if (isFullScreen) Modifier.imePadding() else Modifier),
     ) {
-        // Video viewport container: rounded card in portrait, edge-to-edge black canvas in full screen.
-        val outerShape = if (isFullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp)
-        val innerShape = if (isFullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(12.dp)
+        Row(modifier = if (inlineWindow) Modifier.fillMaxWidth() else Modifier.fillMaxSize()) {
+            if (useRails) {
+                FullScreenRail(width = railWidth, tiles = railTiles) { h ->
+                    RailButton(
+                        label = modeLabel,
+                        height = h,
+                        selected = mouseActive,
+                        description = modeDescription,
+                        iconRes = NectarIcons.forMirrorMode(mouseActive),
+                        iconOnly = compactRail,
+                    ) { toggleControlMode() }
+                    if (mouseActive) {
+                        RailButton(
+                            label = leftClickLabel,
+                            height = h,
+                            iconRes = NectarIcons.LeftClick,
+                            iconOnly = compactRail,
+                        ) { leftClick() }
+                    }
+                    RailButton(
+                        label = rightClickLabel,
+                        height = h,
+                        iconRes = NectarIcons.RightClick,
+                        iconOnly = compactRail,
+                    ) { rightClick(onStatus) }
+                    RailButton(
+                        label = keyboardLabel,
+                        height = h,
+                        selected = showKeyboardBar,
+                        iconRes = NectarIcons.forKeyboard(showKeyboardBar),
+                        iconOnly = compactRail,
+                    ) { showKeyboardBar = !showKeyboardBar }
+                    RailButton(
+                        label = escLabel,
+                        height = h,
+                        description = escDescription,
+                    ) { core.remoteKey(pcId, "escape", onStatus = onStatus) }
+                    RailButton(
+                        label = copyLabel,
+                        height = h,
+                        iconRes = NectarIcons.Copy,
+                        iconOnly = compactRail,
+                    ) { core.remoteKey(pcId, "copy", onStatus = onStatus) }
+                    RailButton(
+                        label = pasteLabel,
+                        height = h,
+                        iconRes = NectarIcons.Clipboard,
+                        iconOnly = compactRail,
+                    ) { core.remoteKey(pcId, "paste", onStatus = onStatus) }
+                }
+            }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .clip(outerShape)
-                .background(Color.Black)
-                .onSizeChanged { viewportSize = it },
-        ) {
-            Box(
+            Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .semantics { contentDescription = viewportDescription }
-                    .pointerInput(pcId, watch, touchpadActive, touchpadSensitivity) {
-                        if (watch != null) {
-                            // Watching: nothing goes to the PC.
-                            detectTapGestures(onTap = { onTap() })
-                            return@pointerInput
-                        }
-                        if (touchpadActive && touchpadSensitivity != null) {
-                            touchpadGestures(
-                                pcId = pcId,
-                                core = core,
-                                sensitivity = touchpadSensitivity,
-                                onStatus = onStatus,
-                                onTap = { bumpOverlay() },
-                            )
-                            return@pointerInput
-                        }
-                        val tapSlop = viewConfiguration.touchSlop
-                        val scrollStepPx = 16.dp.toPx().coerceAtLeast(1f)
-                        val tapTimeoutMs = 280L
-                        val doubleTapWindowMs = 300L
-                        var lastTapUpTimeMs = 0L
-                        var lastTapPos = Offset.Zero
-
-                        awaitEachGesture {
-                            val cw = size.width.toFloat().coerceAtLeast(1f)
-                            val ch = size.height.toFloat().coerceAtLeast(1f)
-                            val viewport = PcMirrorMath.computeVideoViewport(cw, ch, currentAspect)
-
-                            // The PC's point under a finger, through the zoom.
-                            fun pcPoint(at: Offset): Pair<Float, Float>? {
-                                val (x, y) = PcMirrorMath.unzoom(at.x, at.y, viewport, zoom)
-                                return PcMirrorMath.mapTouchToNormalized(x, y, viewport, clampOutside = true)
-                            }
-
-                            val first = awaitFirstDown(requireUnconsumed = false)
-                            val downTime = System.currentTimeMillis()
-                            val downPos = first.position
-                            // A touch on the black bars beside the picture doesn't click its edge.
-                            val initialMapped = if (viewport.contains(downPos.x, downPos.y)) pcPoint(downPos) else null
-                            val touchStartedInVideo = initialMapped != null
-                            var lastX = initialMapped?.first ?: 0.5f
-                            var lastY = initialMapped?.second ?: 0.5f
-                            var twoFingerGesture = false
-                            var didTwoFingerScroll = false
-                            var didPinch = false
-                            var maxPointers = 1
-                            var totalMoved = 0f
-                            var scrollAccumX = 0f
-                            var scrollAccumY = 0f
-                            // Two fingers: undecided until they spread or close (zoom) or
-                            // move together (scroll) past the touch slop.
-                            var twoFingerKind = TwoFingerKind.Undecided
-                            var spreadAtStart = 0f
-                            var centroidAtStart = Offset.Zero
-
-                            // The press waits a moment, so a second finger landing to zoom or
-                            // scroll never clicks the PC first. Moving or holding sends it.
-                            var downSent = false
-                            fun sendDown() {
-                                if (downSent || !touchStartedInVideo) return
-                                downSent = true
-                                core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.DOWN, lastX, lastY))
-                            }
-
-                            while (true) {
-                                val holding = touchStartedInVideo && !downSent && !twoFingerGesture
-                                val event = if (holding) {
-                                    val waited = System.currentTimeMillis() - downTime
-                                    withTimeoutOrNull((PRESS_HOLD_MS - waited).coerceAtLeast(1L)) { awaitPointerEvent() }
-                                } else {
-                                    awaitPointerEvent()
-                                }
-                                if (event == null) {
-                                    sendDown()
-                                    continue
-                                }
-                                val changes = event.changes
-                                var pressedCount = 0
-                                var primaryChange: androidx.compose.ui.input.pointer.PointerInputChange? = null
-                                for (i in 0 until changes.size) {
-                                    val c = changes[i]
-                                    if (c.pressed) {
-                                        if (primaryChange == null) primaryChange = c
-                                        pressedCount++
-                                    }
-                                }
-                                if (pressedCount > maxPointers) {
-                                    maxPointers = pressedCount
-                                }
-                                if (pressedCount == 0 || primaryChange == null) {
-                                    if (touchStartedInVideo && !twoFingerGesture) {
-                                        sendDown()
-                                        core.sendPcMirrorInput(
-                                            pcId,
-                                            MirrorInputEvent.Touch(TouchPhase.UP, lastX, lastY),
-                                        )
-                                    }
-                                    break
-                                }
-                                if (pressedCount >= 2) {
-                                    if (!twoFingerGesture) {
-                                        twoFingerGesture = true
-                                        // Only a press already sent (a drag) needs letting go.
-                                        if (downSent) {
-                                            core.sendPcMirrorInput(
-                                                pcId,
-                                                MirrorInputEvent.Touch(TouchPhase.UP, lastX, lastY),
-                                            )
-                                        }
-                                        spreadAtStart = event.calculateCentroidSize()
-                                        centroidAtStart = event.calculateCentroid()
-                                    }
-                                    if (twoFingerKind == TwoFingerKind.Undecided) {
-                                        val spread = event.calculateCentroidSize()
-                                        val centroid = event.calculateCentroid()
-                                        twoFingerKind = when {
-                                            abs(spread - spreadAtStart) > tapSlop -> TwoFingerKind.Zoom
-                                            (centroid - centroidAtStart).getDistance() > tapSlop -> TwoFingerKind.Scroll
-                                            else -> TwoFingerKind.Undecided
-                                        }
-                                    }
-                                    when (twoFingerKind) {
-                                        TwoFingerKind.Zoom -> {
-                                            val centroid = event.calculateCentroid()
-                                            val pan = event.calculatePan()
-                                            if (centroid.isSpecified) {
-                                                didPinch = true
-                                                zoom = PcMirrorMath.pinch(
-                                                    zoom = zoom,
-                                                    viewport = viewport,
-                                                    focusX = centroid.x - pan.x,
-                                                    focusY = centroid.y - pan.y,
-                                                    factor = event.calculateZoom(),
-                                                    panX = pan.x,
-                                                    panY = pan.y,
-                                                )
-                                            }
-                                        }
-                                        TwoFingerKind.Scroll -> {
-                                            val prev = primaryChange.previousPosition
-                                            val cur = primaryChange.position
-                                            val d = primaryChange.positionChange()
-                                            totalMoved += hypot(d.x, d.y)
-                                            scrollAccumY += (prev.y - cur.y) / scrollStepPx
-                                            scrollAccumX += (cur.x - prev.x) / scrollStepPx
-                                            if (abs(scrollAccumX) > 0.05f || abs(scrollAccumY) > 0.05f) {
-                                                didTwoFingerScroll = true
-                                                val sendDx = scrollAccumX.coerceIn(-10f, 10f)
-                                                val sendDy = scrollAccumY.coerceIn(-10f, 10f)
-                                                scrollAccumX = 0f
-                                                scrollAccumY = 0f
-                                                core.sendPcMirrorInput(
-                                                    pcId,
-                                                    MirrorInputEvent.Scroll(lastX, lastY, sendDx, sendDy),
-                                                )
-                                            }
-                                        }
-                                        TwoFingerKind.Undecided -> Unit
-                                    }
-                                    for (i in 0 until changes.size) {
-                                        changes[i].consume()
-                                    }
-                                } else if (!twoFingerGesture && touchStartedInVideo) {
-                                    val cur = primaryChange.position
-                                    val d = primaryChange.positionChange()
-                                    totalMoved += hypot(d.x, d.y)
-                                    // A drag starts where the finger went down.
-                                    if (totalMoved > tapSlop) sendDown()
-                                    val mapped = if (downSent) pcPoint(cur) else null
-                                    if (mapped != null) {
-                                        val (nx, ny) = mapped
-                                        if (abs(nx - lastX) > 0.002f || abs(ny - lastY) > 0.002f) {
-                                            lastX = nx
-                                            lastY = ny
-                                            core.sendPcMirrorInput(
-                                                pcId,
-                                                MirrorInputEvent.Touch(TouchPhase.MOVE, lastX, lastY),
-                                            )
-                                        }
-                                    }
-                                    for (i in 0 until changes.size) {
-                                        changes[i].consume()
-                                    }
-                                }
-                            }
-
-                            val upTime = System.currentTimeMillis()
-                            val elapsed = upTime - downTime
-                            if (twoFingerGesture && !didTwoFingerScroll && !didPinch && elapsed <= tapTimeoutMs &&
-                                touchStartedInVideo
-                            ) {
-                                // Two-finger quick tap performs a right click at the tapped PC location.
-                                core.remoteButton(pcId, "right", "click")
-                                lastTapUpTimeMs = 0L
-                            } else if (maxPointers == 1 && elapsed <= tapTimeoutMs && totalMoved <= tapSlop * 1.5f) {
-                                val isDoubleTap =
-                                    (upTime - lastTapUpTimeMs) <= doubleTapWindowMs &&
-                                        hypot(downPos.x - lastTapPos.x, downPos.y - lastTapPos.y) <= tapSlop * 3f
-                                if (isDoubleTap && zoom.zoomed) {
-                                    // Zoomed in, a double tap shows the whole screen again.
-                                    lastTapUpTimeMs = 0L
-                                    zoom = PcZoom()
-                                } else if (isDoubleTap && !currentIsFullScreen) {
-                                    lastTapUpTimeMs = 0L
-                                    enterFullScreen(fromButton = true)
-                                } else {
-                                    lastTapUpTimeMs = upTime
-                                    lastTapPos = downPos
-                                    if (currentIsFullScreen) {
-                                        bumpOverlay()
-                                    }
-                                }
-                            } else {
-                                lastTapUpTimeMs = 0L
-                            }
-                        }
-                    },
+                    .weight(1f)
+                    .then(if (inlineWindow) Modifier else Modifier.fillMaxHeight())
+                    .then(if (appHasSideControls) Modifier.padding(horizontal = appVideoPadding) else Modifier),
+                verticalArrangement = Arrangement.spacedBy(if (isFullScreen) 0.dp else 10.dp),
             ) {
-                // Single persistent TextureView positioned to the exact fitted video rectangle.
+                // Video viewport container: rounded card in portrait, edge-to-edge black canvas in full screen.
+                val outerShape = if (isFullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp)
+
                 Box(
                     modifier = Modifier
-                        .layout { measurable, constraints ->
-                            val cw = constraints.maxWidth.toFloat().coerceAtLeast(1f)
-                            val ch = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                            val vp = PcMirrorMath.computeVideoViewport(cw, ch, aspect)
-                            val childW = vp.width.roundToInt().coerceIn(1, constraints.maxWidth.coerceAtLeast(1))
-                            val childH = vp.height.roundToInt().coerceIn(1, constraints.maxHeight.coerceAtLeast(1))
-                            val placeable = measurable.measure(Constraints.fixed(childW, childH))
-                            layout(constraints.maxWidth, constraints.maxHeight) {
-                                placeable.place(vp.left.roundToInt(), vp.top.roundToInt())
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .clip(outerShape)
+                        .background(Color.Black)
+                        .onSizeChanged { viewportSize = it },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .semantics { contentDescription = viewportDescription }
+                            .pointerInput(appFullScreen, appHasSideControls) {
+                                if (appFullScreen && !appHasSideControls) {
+                                    detectTapGestures { bumpOverlay() }
+                                }
                             }
-                        }
-                        .clip(innerShape)
+                            .pointerInput(pcId, attempt, window, watch, mouseActive, mouseSensitivity, appZoomEnabled) {
+                                if (window != null) {
+                                    if (appZoomEnabled) {
+                                        detectTransformGestures { centroid, pan, factor, _ ->
+                                            if (currentCanZoom) {
+                                                val viewport = PcMirrorMath.computeVideoViewport(
+                                                    size.width.toFloat(), size.height.toFloat(), currentAspect,
+                                                )
+                                                zoom = PcMirrorMath.pinch(
+                                                    zoom, viewport, centroid.x, centroid.y, factor, pan.x, pan.y,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    return@pointerInput
+                                }
+                                if (watch != null) {
+                                    // Watching: nothing goes to the PC.
+                                    detectTapGestures(onTap = { onTap() })
+                                    return@pointerInput
+                                }
+                                if (mouseActive) {
+                                    mouseGestures(
+                                        pcId = pcId,
+                                        core = core,
+                                        sensitivity = mouseSensitivity,
+                                        aspect = { currentAspect },
+                                        getZoom = { zoom },
+                                        setZoom = { zoom = it },
+                                        getPointer = { pointerPos },
+                                        setPointer = { pointerPos = it },
+                                        onHoldingChange = { mouseHolding = it },
+                                        onHoldHaptic = {
+                                            view.performHapticFeedback(
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                                    HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
+                                                } else {
+                                                    HapticFeedbackConstants.CLOCK_TICK
+                                                },
+                                            )
+                                        },
+                                        onDismissHint = { showMouseHint = false },
+                                        onStatus = onStatus,
+                                        inputBlocked = { !currentCanSendInput },
+                                        swipe = swipe,
+                                        pressRef = pressRef,
+                                    )
+                                    return@pointerInput
+                                }
+                                val tapSlop = viewConfiguration.touchSlop
+                                val scrollStepPx = 16.dp.toPx().coerceAtLeast(1f)
+                                val tapTimeoutMs = 280L
+                                val doubleTapWindowMs = 300L
+                                var lastTapUpTimeMs = 0L
+                                var lastTapPos = Offset.Zero
+
+                                awaitEachGesture {
+                                    val cw = size.width.toFloat().coerceAtLeast(1f)
+                                    val ch = size.height.toFloat().coerceAtLeast(1f)
+                                    val viewport = PcMirrorMath.computeVideoViewport(cw, ch, currentAspect)
+
+                                    // The PC's point under a finger, through the zoom.
+                                    fun pcPoint(at: Offset): Pair<Float, Float>? {
+                                        val (x, y) = PcMirrorMath.unzoom(at.x, at.y, viewport, zoom)
+                                        return PcMirrorMath.mapTouchToNormalized(x, y, viewport, clampOutside = true)
+                                    }
+
+                                    val first = awaitFirstDown(requireUnconsumed = false)
+                                    val downTime = System.currentTimeMillis()
+                                    val downPos = first.position
+                                    // A touch on the black bars beside the picture doesn't click its edge.
+                                    val initialMapped = if (currentCanSendInput && viewport.contains(downPos.x, downPos.y)) {
+                                        pcPoint(downPos)
+                                    } else null
+                                    val touchStartedInVideo = initialMapped != null
+                                    var lastX = initialMapped?.first ?: 0.5f
+                                    var lastY = initialMapped?.second ?: 0.5f
+                                    if (touchStartedInVideo) {
+                                        lastTouchPos = PointerPos(lastX, lastY)
+                                    }
+                                    var twoFingerGesture = false
+                                    var didTwoFingerScroll = false
+                                    var didPinch = false
+                                    var maxPointers = 1
+                                    var totalMoved = 0f
+                                    var scrollAccumX = 0f
+                                    var scrollAccumY = 0f
+                                    // Two fingers: undecided until they spread or close (zoom) or
+                                    // move together (scroll) past the touch slop.
+                                    var twoFingerKind = TwoFingerKind.Undecided
+                                    var spreadAtStart = 0f
+                                    var centroidAtStart = Offset.Zero
+                                    // Three fingers landing together: sideways switches the PC's
+                                    // screen, anything else does nothing on the PC.
+                                    var threeFinger: ThreeFingerKind? = null
+                                    var thirdFingerLate = false
+                                    var oneFingerDrag = false
+                                    var swipeMoved = Offset.Zero
+                                    var swipeBegun = false
+                                    val swipeVelocity = VelocityTracker()
+
+                                    // The press waits a moment, so a second finger landing to zoom or
+                                    // scroll never clicks the PC first. Moving or holding sends it.
+                                    // While a switch waits for the new screen, nothing goes to the PC.
+                                    val press = PcPress(
+                                        switching = { !currentCanSendInput },
+                                        onDown = {
+                                            core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.DOWN, lastX, lastY))
+                                        },
+                                        onUp = {
+                                            core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.UP, lastX, lastY))
+                                        },
+                                    )
+                                    pressRef.press = press
+                                    fun sendDown() {
+                                        if (touchStartedInVideo) press.press()
+                                    }
+
+                                    try {
+                                        while (true) {
+                                            val holding = touchStartedInVideo && !press.down && !twoFingerGesture && press.live()
+                                            val event = if (holding) {
+                                                val waited = System.currentTimeMillis() - downTime
+                                                withTimeoutOrNull((PRESS_HOLD_MS - waited).coerceAtLeast(1L)) { awaitPointerEvent() }
+                                            } else {
+                                                awaitPointerEvent()
+                                            }
+                                            if (event == null) {
+                                                sendDown()
+                                                continue
+                                            }
+                                            val changes = event.changes
+                                            var pressedCount = 0
+                                            var primaryChange: PointerInputChange? = null
+                                            for (i in 0 until changes.size) {
+                                                val c = changes[i]
+                                                if (c.pressed) {
+                                                    if (primaryChange == null) primaryChange = c
+                                                    pressedCount++
+                                                }
+                                            }
+                                            if (pressedCount > maxPointers) {
+                                                maxPointers = pressedCount
+                                            }
+                                            if (threeFinger == null && !thirdFingerLate && pressedCount >= 3) {
+                                                val sinceFirst = changes[0].uptimeMillis - first.uptimeMillis
+                                                val counts = ScreenSwipeMath.thirdFingerCounts(
+                                                    elapsedMs = sinceFirst,
+                                                    twoFingerUndecided = twoFingerKind == TwoFingerKind.Undecided,
+                                                    dragStarted = oneFingerDrag,
+                                                )
+                                                if (counts) {
+                                                    threeFinger = ThreeFingerKind.Undecided
+                                                    if (!twoFingerGesture) {
+                                                        twoFingerGesture = true
+                                                        // A press held on the PC lets go first.
+                                                        press.release()
+                                                    }
+                                                } else {
+                                                    thirdFingerLate = true
+                                                }
+                                            }
+                                            if (threeFinger != null) {
+                                                // Nothing goes to the PC. Sideways moves the pages when
+                                                // the PC has another screen to show.
+                                                if (pressedCount == 0) {
+                                                    if (swipeBegun) swipe.end(swipeVelocity.calculateVelocity().x)
+                                                    break
+                                                }
+                                                val step = event.sharedMove()
+                                                swipeMoved += step
+                                                swipeVelocity.addPosition(changes[0].uptimeMillis, swipeMoved)
+                                                if (threeFinger == ThreeFingerKind.Undecided) {
+                                                    threeFinger = ScreenSwipeMath.lock(swipeMoved.x, swipeMoved.y, tapSlop)
+                                                    if (threeFinger == ThreeFingerKind.Sideways) {
+                                                        swipeBegun = swipe.begin()
+                                                        // The pages catch up with the fingers.
+                                                        if (swipeBegun) swipe.drag(swipeMoved.x)
+                                                    }
+                                                } else if (swipeBegun) {
+                                                    swipe.drag(step.x)
+                                                }
+                                                for (i in 0 until changes.size) {
+                                                    changes[i].consume()
+                                                }
+                                                continue
+                                            }
+                                            if (pressedCount == 0 || primaryChange == null) {
+                                                if (!twoFingerGesture) {
+                                                    sendDown()
+                                                    press.release()
+                                                }
+                                                break
+                                            }
+                                            if (pressedCount >= 2) {
+                                                if (!twoFingerGesture) {
+                                                    twoFingerGesture = true
+                                                    // Only a press already sent (a drag) needs letting go.
+                                                    press.release()
+                                                    spreadAtStart = event.calculateCentroidSize()
+                                                    centroidAtStart = event.calculateCentroid()
+                                                }
+                                                if (twoFingerKind == TwoFingerKind.Undecided) {
+                                                    val spread = event.calculateCentroidSize()
+                                                    val centroid = event.calculateCentroid()
+                                                    twoFingerKind = when {
+                                                        abs(spread - spreadAtStart) > tapSlop -> TwoFingerKind.Zoom
+                                                        (centroid - centroidAtStart).getDistance() > tapSlop -> TwoFingerKind.Scroll
+                                                        else -> TwoFingerKind.Undecided
+                                                    }
+                                                }
+                                                when (twoFingerKind) {
+                                                    TwoFingerKind.Zoom -> {
+                                                        val centroid = event.calculateCentroid()
+                                                        val pan = event.calculatePan()
+                                                        // The new screen opens whole, not zoomed behind its card.
+                                                        if (centroid.isSpecified && !swipe.awaitingFrame) {
+                                                            didPinch = true
+                                                            zoom = PcMirrorMath.pinch(
+                                                                zoom = zoom,
+                                                                viewport = viewport,
+                                                                focusX = centroid.x - pan.x,
+                                                                focusY = centroid.y - pan.y,
+                                                                factor = event.calculateZoom(),
+                                                                panX = pan.x,
+                                                                panY = pan.y,
+                                                            )
+                                                        }
+                                                    }
+                                                    TwoFingerKind.Scroll -> {
+                                                        val prev = primaryChange.previousPosition
+                                                        val cur = primaryChange.position
+                                                        val d = primaryChange.positionChange()
+                                                        totalMoved += hypot(d.x, d.y)
+                                                        scrollAccumY += (prev.y - cur.y) / scrollStepPx
+                                                        scrollAccumX += (cur.x - prev.x) / scrollStepPx
+                                                        if (abs(scrollAccumX) > 0.05f || abs(scrollAccumY) > 0.05f) {
+                                                            didTwoFingerScroll = true
+                                                            val sendDx = scrollAccumX.coerceIn(-10f, 10f)
+                                                            val sendDy = scrollAccumY.coerceIn(-10f, 10f)
+                                                            scrollAccumX = 0f
+                                                            scrollAccumY = 0f
+                                                            if (press.live()) {
+                                                                core.sendPcMirrorInput(
+                                                                    pcId,
+                                                                    MirrorInputEvent.Scroll(lastX, lastY, sendDx, sendDy),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    TwoFingerKind.Undecided -> Unit
+                                                }
+                                                for (i in 0 until changes.size) {
+                                                    changes[i].consume()
+                                                }
+                                            } else if (!twoFingerGesture && touchStartedInVideo) {
+                                                val cur = primaryChange.position
+                                                val d = primaryChange.positionChange()
+                                                totalMoved += hypot(d.x, d.y)
+                                                // A drag starts where the finger went down.
+                                                if (totalMoved > tapSlop) {
+                                                    sendDown()
+                                                    oneFingerDrag = true
+                                                }
+                                                val mapped = if (press.held && press.live()) pcPoint(cur) else null
+                                                if (mapped != null) {
+                                                    val (nx, ny) = mapped
+                                                    if (abs(nx - lastX) > 0.002f || abs(ny - lastY) > 0.002f) {
+                                                        lastX = nx
+                                                        lastY = ny
+                                                        lastTouchPos = PointerPos(lastX, lastY)
+                                                        core.sendPcMirrorInput(
+                                                            pcId,
+                                                            MirrorInputEvent.Touch(TouchPhase.MOVE, lastX, lastY),
+                                                        )
+                                                    }
+                                                }
+                                                for (i in 0 until changes.size) {
+                                                    changes[i].consume()
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        // The gesture stopped short (the view went, or its mode changed).
+                                        press.release()
+                                        if (swipeBegun) swipe.abandon()
+                                        if (pressRef.press === press) pressRef.press = null
+                                    }
+
+                                    val upTime = System.currentTimeMillis()
+                                    val elapsed = upTime - downTime
+                                    if (twoFingerGesture && maxPointers == 2 && !didTwoFingerScroll && !didPinch &&
+                                        elapsed <= tapTimeoutMs && touchStartedInVideo
+                                    ) {
+                                        // A quick tap with two fingers, not three, right-clicks where it lands.
+                                        if (press.live()) core.remoteButton(pcId, "right", "click")
+                                        lastTapUpTimeMs = 0L
+                                    } else if (maxPointers == 1 && elapsed <= tapTimeoutMs && totalMoved <= tapSlop * 1.5f) {
+                                        val isDoubleTap =
+                                            (upTime - lastTapUpTimeMs) <= doubleTapWindowMs &&
+                                                hypot(downPos.x - lastTapPos.x, downPos.y - lastTapPos.y) <= tapSlop * 3f
+                                        if (isDoubleTap && zoom.zoomed) {
+                                            // Zoomed in, a double tap shows the whole screen again.
+                                            lastTapUpTimeMs = 0L
+                                            zoom = PcZoom()
+                                        } else if (isDoubleTap && !currentIsFullScreen) {
+                                            lastTapUpTimeMs = 0L
+                                            enterFullScreen(fromButton = true)
+                                        } else {
+                                            lastTapUpTimeMs = upTime
+                                            lastTapPos = downPos
+                                        }
+                                    } else {
+                                        lastTapUpTimeMs = 0L
+                                    }
+                                }
+                            },
+                    ) {
+                val pageCorner = if (isFullScreen) 0.dp else 12.dp
+                val snap = swipe.snapshot
+                val anchorScreen = displays.getOrNull(swipe.anchor)
+                // A screen on its way shows its card, which stays under its picture as it fades in.
+                if (anchorScreen != null && (swipe.awaitingFrame || swipe.fade.value < 1f)) {
+                    ScreenCard(
+                        number = swipe.anchor + 1,
+                        width = anchorScreen.width.toInt(),
+                        height = anchorScreen.height.toInt(),
+                        ring = swipe.ring,
+                        modifier = Modifier.swipePage(swipe, neighbourPage = false, aspect = { aspect }, baseCorner = pageCorner),
+                    )
+                }
+                // Single persistent TextureView positioned to the exact fitted video rectangle.
+                // While a swipe moves it, a still of it moves instead, and it stays hidden
+                // until a new screen's first frame, rather than show the old one stretched.
+                Box(
+                    modifier = Modifier
+                        .swipePage(
+                            swipe,
+                            neighbourPage = false,
+                            aspect = { aspect },
+                            baseCorner = pageCorner,
+                            alpha = { if (swipe.liveShowing) swipe.fade.value else 0f },
+                        )
                         // Zoomed, inside the picture's own frame: the bars beside it stay put.
                         .graphicsLayer {
+                            alpha = if (hasRenderedFrame && !captureFailed) 1f else 0f
                             transformOrigin = TransformOrigin(0f, 0f)
                             scaleX = zoom.scale
                             scaleY = zoom.scale
@@ -1269,6 +1936,7 @@ fun PcMirrorView(
                     AndroidView(
                         factory = { ctx ->
                             TextureView(ctx).apply {
+                                textureRef.view = this
                                 isOpaque = false
                                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                     private var activeSt: SurfaceTexture? = null
@@ -1305,74 +1973,617 @@ fun PcMirrorView(
                                 }
                             }
                         },
+                        onRelease = { if (textureRef.view === it) textureRef.view = null },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
+                if (snap != null && snap.index == swipe.anchor) {
+                    SnapshotPage(
+                        snap,
+                        Modifier.swipePage(swipe, neighbourPage = false, aspect = { snap.aspect }, baseCorner = pageCorner),
+                    )
+                }
+                // The screen beside it. With animations off, nothing slides in.
+                val neighbour = swipe.neighbour
+                if (neighbour != null && !reducedMotion) {
+                    val neighbourModifier = Modifier.swipePage(
+                        swipe,
+                        neighbourPage = true,
+                        aspect = { pageAspect(neighbour) },
+                        baseCorner = pageCorner,
+                    )
+                    val neighbourScreen = displays.getOrNull(neighbour)
+                    if (snap != null && snap.index == neighbour) {
+                        SnapshotPage(snap, neighbourModifier)
+                    } else if (neighbourScreen != null) {
+                        ScreenCard(
+                            number = neighbour + 1,
+                            width = neighbourScreen.width.toInt(),
+                            height = neighbourScreen.height.toInt(),
+                            ring = false,
+                            modifier = neighbourModifier,
+                        )
+                    }
+                }
 
-                if (!hasRenderedFrame) {
+                // A switch keeps its own card up instead.
+                if ((!hasRenderedFrame && !swipe.awaitingFrame) || captureFailed) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(16.dp))
                             .padding(horizontal = 20.dp, vertical = 16.dp),
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(28.dp),
-                            strokeWidth = 2.5.dp,
-                            color = Color.White,
-                        )
-                        Text(
-                            text = stringResource(R.string.pc_mirror_connecting, pcName),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color.White,
-                        )
+                        if (captureFailed) {
+                            Text(
+                                text = stringResource(
+                                    if (chooseAfterFailure != null) R.string.pc_mirror_source_unavailable
+                                    else R.string.pc_mirror_capture_failed,
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (chooseAfterFailure != null) {
+                                TextButton(onClick = {
+                                    if (isFullScreen) exitFullScreen(fromManualCollapse = true)
+                                    chooseAfterFailure()
+                                }) {
+                                    Text(stringResource(R.string.pc_mirror_choose_source))
+                                }
+                            } else {
+                                TextButton(onClick = { requestTick++ }) {
+                                    Text(stringResource(R.string.action_try_again))
+                                }
+                            }
+                        } else {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 2.5.dp,
+                            )
+                            Text(
+                                text = stringResource(R.string.pc_mirror_connecting, pcName),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
 
-            }
+                        // Mouse mode pointer ring: marks where the next click lands, independent of stream lag.
+                        if (mouseActive && hasRenderedFrame && !swipe.awaitingFrame && !swipe.dragging) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val vp = PcMirrorMath.computeVideoViewport(size.width, size.height, aspect)
+                                val (cx, cy) = MouseModeMath.pointerInContainer(pointerPos, vp, zoom)
+                                val center = Offset(cx, cy)
+                                val radius = 12.dp.toPx()
+                                if (mouseHolding) {
+                                    drawCircle(
+                                        color = Color.White.copy(alpha = 0.22f),
+                                        radius = radius,
+                                        center = center,
+                                    )
+                                }
+                                drawCircle(
+                                    color = Color.Black.copy(alpha = 0.72f),
+                                    radius = radius,
+                                    center = center,
+                                    style = Stroke(width = 4.dp.toPx()),
+                                )
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = radius,
+                                    center = center,
+                                    style = Stroke(width = 2.dp.toPx()),
+                                )
+                            }
+                        }
 
-            // Expand button in the corner of the portrait viewer
-            if (!isFullScreen && watch == null) {
-                IconButton(
-                    onClick = { enterFullScreen(fromButton = true) },
-                    colors = IconButtonDefaults.iconButtonColors(
-                        containerColor = Color.Black.copy(alpha = 0.58f),
-                        contentColor = Color.White,
-                    ),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp)
-                        .size(38.dp)
-                        .semantics { contentDescription = fullScreenLabel },
-                ) {
-                    ExpandCollapseIcon(isFullScreen = false)
+                        // Which screen shows, at the top of the picture.
+                        val pillTopExtra = if (isFullScreen && watch == null && !useRails && overlayVisible) 58.dp else 10.dp
+                        ScreenPill(
+                            visible = swipe.pill && showScreens,
+                            screens = displays.mapIndexed { i, screen ->
+                                PillScreen(
+                                    widthDp = ScreenSwipeMath.shapeWidthDp(screen.width.toInt(), screen.height.toInt()),
+                                    current = i == swipe.anchor,
+                                    target = swipe.crossed && i == swipe.neighbour,
+                                )
+                            },
+                            current = shownScreen,
+                            hint = swipe.hint,
+                            crossings = swipe.crossings,
+                            reduced = reducedMotion,
+                            modifier = Modifier.layout { measurable, constraints ->
+                                val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+                                val vp = PcMirrorMath.computeVideoViewport(
+                                    constraints.maxWidth.toFloat(),
+                                    constraints.maxHeight.toFloat(),
+                                    aspect,
+                                )
+                                layout(constraints.maxWidth, constraints.maxHeight) {
+                                    placeable.place(
+                                        (constraints.maxWidth - placeable.width) / 2,
+                                        (vp.top + pillTopExtra.toPx()).roundToInt(),
+                                    )
+                                }
+                            },
+                        )
+                    }
+
+                    // One-time hint the first time the user enters Mouse mode.
+                    if (mouseActive) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showMouseHint,
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(220)),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 20.dp, vertical = 14.dp),
+                        ) {
+                            Text(
+                                text = mouseHintText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(16.dp))
+                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                    }
+
+                    // Expand button in the corner of the portrait viewer
+                    if (!isFullScreen && controlsEnabled && !captureFailed) {
+                        IconButton(
+                            onClick = { enterFullScreen(fromButton = true) },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = Color.Black.copy(alpha = 0.58f),
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp)
+                                .size(38.dp)
+                                .semantics { contentDescription = fullScreenLabel },
+                        ) {
+                            ExpandCollapseIcon(isFullScreen = false)
+                        }
+                    }
+
+                    // Slim overlay row in full screen when margins are too narrow for rails.
+                    // Both the handle and the row live at the top edge so they never cover the PC taskbar.
+                    if (isFullScreen && controlsEnabled && !captureFailed && !useRails) {
+                        if (!overlayVisible && !touchExplorationEnabled) {
+                            OverlayHandle(
+                                description = showControlsLabel,
+                                onClick = { bumpOverlay() },
+                                modifier = Modifier.align(Alignment.TopCenter),
+                            )
+                        }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = overlayVisible,
+                            enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180)),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(220)),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(24.dp),
+                                color = Color(0xCC14161B),
+                                contentColor = Color.White,
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TextButton(
+                                        onClick = {
+                                            bumpOverlay()
+                                            toggleControlMode()
+                                        },
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = if (mouseActive) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                Color.White
+                                            },
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .height(36.dp)
+                                            .semantics {
+                                                contentDescription = modeDescription
+                                                selected = mouseActive
+                                            },
+                                    ) {
+                                        Text(
+                                            modeLabel,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    if (mouseActive) {
+                                        OverlayKey(leftClickLabel) {
+                                            bumpOverlay()
+                                            leftClick()
+                                        }
+                                    }
+                                    OverlayKey(rightClickLabel) {
+                                        bumpOverlay()
+                                        rightClick(onStatus)
+                                    }
+                                    OverlayKey(taskViewLabel) {
+                                        bumpOverlay()
+                                        core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("recents"))
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            bumpOverlay()
+                                            showKeyboardBar = !showKeyboardBar
+                                        },
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = if (showKeyboardBar) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                Color.White
+                                            },
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .height(36.dp)
+                                            .semantics {
+                                                contentDescription = keyboardLabel
+                                                selected = showKeyboardBar
+                                            },
+                                    ) {
+                                        Text(
+                                            keyboardLabel,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    // The same keys as the side rails in landscape (#306).
+                                    OverlayKey(escLabel, escDescription) {
+                                        bumpOverlay()
+                                        core.remoteKey(pcId, "escape", onStatus = onStatus)
+                                    }
+                                    OverlayKey(copyLabel) {
+                                        bumpOverlay()
+                                        core.remoteKey(pcId, "copy", onStatus = onStatus)
+                                    }
+                                    OverlayKey(pasteLabel) {
+                                        bumpOverlay()
+                                        core.remoteKey(pcId, "paste", onStatus = onStatus)
+                                    }
+                                    OverlayKey(switchWindowLabel) {
+                                        bumpOverlay()
+                                        core.remoteKey(pcId, "tab", listOf("alt"), onStatus)
+                                    }
+                                    OverlayKey(undoLabel) {
+                                        bumpOverlay()
+                                        core.remoteKey(pcId, "undo", onStatus = onStatus)
+                                    }
+                                    if (showScreens) {
+                                        OverlayKey(screenLabel, screenA11yLabel) {
+                                            bumpOverlay()
+                                            nextScreen()
+                                        }
+                                    }
+                                    OverlayKey(qualityShortLabel, qualityA11yLabel) {
+                                        bumpOverlay()
+                                        onStreamQuality()
+                                    }
+                                    IconButton(
+                                        onClick = { exitFullScreen(fromManualCollapse = true) },
+                                        colors = IconButtonDefaults.iconButtonColors(
+                                            containerColor = Color.White.copy(alpha = 0.12f),
+                                            contentColor = Color.White,
+                                        ),
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .semantics { contentDescription = exitFullScreenLabel },
+                                    ) {
+                                        ExpandCollapseIcon(isFullScreen = true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Keyboard input bar: sits below the weight(1f) video container inside the center
+                // column so side rails stay full height and opening the IME never covers the picture.
+                if (controlsEnabled && !captureFailed && showKeyboardBar) {
+                    val typePlaceholder = stringResource(R.string.remote_type_placeholder, pcName)
+                    val enterLabel = stringResource(R.string.pc_mirror_enter)
+                    val backspaceLabel = stringResource(R.string.pc_mirror_backspace)
+
+                    // Every letter reaches the PC as it's typed. The field keeps what was
+                    // typed so the keyboard can autocorrect; a correction goes over as
+                    // Backspaces and the new word.
+                    fun type(next: TextFieldValue) {
+                        if (!canSendInput) return
+                        val diff = typingDiff(typed.text, next.text)
+                        repeat(diff.backspaces) { core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("backspace")) }
+                        if (diff.added.isNotEmpty()) core.sendPcMirrorInput(pcId, MirrorInputEvent.Text(diff.added))
+                        typed = next
+                    }
+
+                    fun pressEnter() {
+                        if (!canSendInput) return
+                        core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("enter"))
+                        typed = TextFieldValue("")
+                    }
+
+                    fun pressBackspace() {
+                        if (!canSendInput) return
+                        val text = typed.text
+                        if (text.isEmpty()) {
+                            core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("backspace"))
+                        } else {
+                            // The last character goes from the field and the PC alike.
+                            val kept = text.substring(0, text.offsetByCodePoints(text.length, -1))
+                            type(TextFieldValue(kept, TextRange(kept.length)))
+                        }
+                    }
+
+                    if (isFullScreen) {
+                        // Compact full-screen keys row: 44 dp single-line field and 40 dp visual
+                        // Enter/Backspace icons inside 48 dp touch targets.
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF101216))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicTextField(
+                                value = typed,
+                                onValueChange = { type(it) },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.White),
+                                cursorBrush = SolidColor(Color.White),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { pressEnter() }),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .focusRequester(keyboardFocusRequester)
+                                    .semantics { contentDescription = typePlaceholder },
+                                decorationBox = { innerTextField ->
+                                    Box(
+                                        contentAlignment = Alignment.CenterStart,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(10.dp))
+                                            .border(1.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
+                                            .padding(horizontal = 12.dp),
+                                    ) {
+                                        if (typed.text.isEmpty()) {
+                                            Text(
+                                                text = typePlaceholder,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = Color.White.copy(alpha = 0.55f),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
+                                },
+                            )
+                            IconButton(
+                                onClick = { pressEnter() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .semantics { contentDescription = enterLabel },
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .background(
+                                            MaterialTheme.colorScheme.secondaryContainer,
+                                            RoundedCornerShape(10.dp),
+                                        ),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(NectarIcons.KeyboardReturn),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(NectarIconSize.Md),
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { pressBackspace() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .semantics { contentDescription = backspaceLabel },
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .background(Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+                                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(10.dp)),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(NectarIcons.Backspace),
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(NectarIconSize.Md),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = typed,
+                                onValueChange = { type(it) },
+                                placeholder = { Text(typePlaceholder) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { pressEnter() }),
+                                colors = OutlinedTextFieldDefaults.colors(),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(keyboardFocusRequester)
+                                    .semantics { contentDescription = typePlaceholder },
+                            )
+                            FilledTonalButton(
+                                onClick = { pressEnter() },
+                                modifier = Modifier.semantics { contentDescription = enterLabel },
+                            ) {
+                                Text(enterLabel)
+                            }
+                            OutlinedButton(
+                                onClick = { pressBackspace() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.semantics { contentDescription = backspaceLabel },
+                            ) {
+                                Icon(
+                                    painter = painterResource(NectarIcons.Backspace),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(NectarIconSize.Md),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (inlineWindow && watch == null) {
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onStreamQuality,
+                            modifier = Modifier.semantics { contentDescription = qualityA11yLabel },
+                        ) { FitLabel(qualityLabel) }
+                        if (!captureFailed) {
+                            IconButton(
+                                onClick = { enterFullScreen(fromButton = true) },
+                                modifier = Modifier.semantics { contentDescription = fullScreenLabel },
+                            ) { ExpandCollapseIcon(isFullScreen = false) }
+                        }
+                    }
+                }
+
+                // Portrait action bar
+                if (!isFullScreen && controlsEnabled && !captureFailed) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { rightClick() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = rightClickLabel },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        ) {
+                            FitLabel(rightClickLabel)
+                        }
+                        OutlinedButton(
+                            onClick = { core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("recents")) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = taskViewLabel },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        ) {
+                            FitLabel(taskViewLabel)
+                        }
+                        FilledTonalButton(
+                            onClick = { showKeyboardBar = !showKeyboardBar },
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { contentDescription = keyboardLabel },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        ) {
+                            FitLabel(keyboardLabel)
+                        }
+                        if (showScreens) {
+                            OutlinedButton(
+                                onClick = nextScreen,
+                                modifier = Modifier.semantics { contentDescription = screenA11yLabel },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            ) {
+                                FitLabel(screenLabel)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onStreamQuality()
+                            },
+                            modifier = Modifier.semantics { contentDescription = qualityA11yLabel },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        ) {
+                            FitLabel(qualityShortLabel)
+                        }
+                    }
+                    if (soundOffered) {
+                        SoundOnPhoneRow(
+                            checked = soundOn,
+                            onCheckedChange = { on ->
+                                soundOn = on
+                                PcViewerSound.setOn(context, on)
+                                reconnectTick++
+                            },
+                        )
+                    }
                 }
             }
 
-            // Landscape full screen leaves black space beside the picture: the controls
-            // live there, always shown, and never cover the PC's screen.
             if (useRails) {
-                // One tile size for both sides, from the longer one.
-                val tiles = if (touchpadSensitivity != null) 6 else 5
-                FullScreenRail(width = railWidth, tiles = tiles, modifier = Modifier.align(Alignment.CenterStart)) { h ->
-                    if (touchpadSensitivity != null) {
-                        RailButton(touchpadLabel, h, selected = touchpadMode) { touchpadMode = !touchpadMode }
+                FullScreenRail(width = railWidth, tiles = railTiles) { h ->
+                    RailButton(
+                        label = taskViewLabel,
+                        height = h,
+                        iconRes = NectarIcons.TaskView,
+                        iconOnly = compactRail,
+                    ) { core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("recents")) }
+                    RailButton(
+                        label = switchWindowLabel,
+                        height = h,
+                        iconRes = NectarIcons.Window,
+                        iconOnly = compactRail,
+                    ) { core.remoteKey(pcId, "tab", listOf("alt"), onStatus) }
+                    RailButton(
+                        label = undoLabel,
+                        height = h,
+                        iconRes = NectarIcons.Undo,
+                        iconOnly = compactRail,
+                    ) { core.remoteKey(pcId, "undo", onStatus = onStatus) }
+                    RailButton(
+                        label = qualityShortLabel,
+                        height = h,
+                        description = qualityA11yLabel,
+                    ) {
+                        onStreamQuality()
                     }
-                    RailButton(rightClickLabel, h) { core.remoteButton(pcId, "right", "click", onStatus) }
-                    RailButton(keyboardLabel, h, selected = showKeyboardBar) { showKeyboardBar = !showKeyboardBar }
-                    RailButton(escLabel, h, description = escDescription) { core.remoteKey(pcId, "escape", onStatus = onStatus) }
-                    RailButton(copyLabel, h) { core.remoteKey(pcId, "copy", onStatus = onStatus) }
-                    RailButton(pasteLabel, h) { core.remoteKey(pcId, "paste", onStatus = onStatus) }
-                }
-                FullScreenRail(width = railWidth, tiles = tiles, modifier = Modifier.align(Alignment.CenterEnd)) { h ->
-                    RailButton(taskViewLabel, h) { core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("recents")) }
-                    RailButton(switchWindowLabel, h) { core.remoteKey(pcId, "tab", listOf("alt"), onStatus) }
-                    RailButton(undoLabel, h) { core.remoteKey(pcId, "undo", onStatus = onStatus) }
-                    RailButton(qualityShortLabel, h, description = qualityA11yLabel) {
-                        highQuality = !highQuality
-                        reconnectTick++
+                    if (showScreens) {
+                        RailButton(
+                            label = screenLabel,
+                            height = h,
+                            description = screenA11yLabel,
+                            iconRes = NectarIcons.Desktop,
+                            iconOnly = compactRail,
+                        ) { nextScreen() }
                     }
                     RailTile(
                         height = h,
@@ -1384,287 +2595,172 @@ fun PcMirrorView(
                     }
                 }
             }
+        }
 
-            // Slim overlay row in full screen: appears on tap and fades out after 3 s
-            if (isFullScreen && watch == null && !useRails) {
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = overlayVisible,
-                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180)),
-                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(220)),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(24.dp),
-                        color = Color(0xCC14161B),
-                        contentColor = Color.White,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+        if (appFullScreen) {
+            val floating = !appHasSideControls
+            androidx.compose.animation.AnimatedVisibility(
+                visible = appHasSideControls || overlayVisible || captureFailed,
+                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180)),
+                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(220)),
+                modifier = Modifier.align(AbsoluteAlignment.CenterRight)
+                    .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Right + WindowInsetsSides.Vertical)),
+            ) {
+                FullScreenRail(
+                    width = if (floating) COMPACT_APP_RAIL_WIDTH else appRailWidth,
+                    tiles = if (captureFailed) 1 else 3,
+                ) { height ->
+                    if (!captureFailed) {
+                        RailTile(
+                            height,
+                            selected = appZoomEnabled,
+                            description = appZoomLabel,
+                            emphasizeSelection = true,
+                            floating = floating,
+                            onClick = ::toggleAppZoom,
                         ) {
-                            TextButton(
-                                onClick = {
-                                    bumpOverlay()
-                                    core.remoteButton(pcId, "right", "click")
-                                },
-                                colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .semantics { contentDescription = rightClickLabel },
-                            ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                ZoomInIcon()
                                 Text(
-                                    rightClickLabel,
-                                    style = MaterialTheme.typography.labelLarge,
+                                    appZoomLabel,
+                                    style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
+                                    autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 11.sp),
                                 )
-                            }
-                            TextButton(
-                                onClick = {
-                                    bumpOverlay()
-                                    core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("recents"))
-                                },
-                                colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .semantics { contentDescription = taskViewLabel },
-                            ) {
-                                Text(
-                                    taskViewLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    maxLines = 1,
-                                )
-                            }
-                            TextButton(
-                                onClick = {
-                                    bumpOverlay()
-                                    showKeyboardBar = !showKeyboardBar
-                                },
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = if (showKeyboardBar) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        Color.White
-                                    },
-                                ),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .semantics { contentDescription = keyboardLabel },
-                            ) {
-                                Text(
-                                    keyboardLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    maxLines = 1,
-                                )
-                            }
-                            if (touchpadSensitivity != null) {
-                                TextButton(
-                                    onClick = {
-                                        bumpOverlay()
-                                        touchpadMode = !touchpadMode
-                                    },
-                                    colors = ButtonDefaults.textButtonColors(
-                                        contentColor = if (touchpadMode) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            Color.White
-                                        },
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                    modifier = Modifier
-                                        .height(36.dp)
-                                        .semantics {
-                                            contentDescription = touchpadLabel
-                                            selected = touchpadMode
-                                        },
-                                ) {
-                                    Text(
-                                        touchpadLabel,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                            TextButton(
-                                onClick = {
-                                    bumpOverlay()
-                                    highQuality = !highQuality
-                                    reconnectTick++
-                                },
-                                colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .semantics { contentDescription = qualityA11yLabel },
-                            ) {
-                                Text(
-                                    qualityShortLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    maxLines = 1,
-                                )
-                            }
-                            IconButton(
-                                onClick = { exitFullScreen(fromManualCollapse = true) },
-                                colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = Color.White.copy(alpha = 0.12f),
-                                    contentColor = Color.White,
-                                ),
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .semantics { contentDescription = exitFullScreenLabel },
-                            ) {
-                                ExpandCollapseIcon(isFullScreen = true)
                             }
                         }
+                        RailButton(qualityShortLabel, height, description = qualityA11yLabel, floating = floating) {
+                            bumpOverlay()
+                            onStreamQuality()
+                        }
+                    }
+                    RailTile(
+                        height,
+                        selected = false,
+                        description = exitFullScreenLabel,
+                        floating = floating,
+                        onClick = { exitFullScreen(fromManualCollapse = true) },
+                    ) {
+                        ExpandCollapseIcon(isFullScreen = true)
                     }
                 }
             }
         }
+    }
+}
 
-        // Keyboard input bar: sits below the weight(1f) video container inside an imePadding() Column,
-        // so opening the IME shifts the video up and never covers the picture.
-        if (showKeyboardBar) {
-            val typePlaceholder = stringResource(R.string.remote_type_placeholder, pcName)
-            val enterLabel = stringResource(R.string.pc_mirror_enter)
-            val backspaceLabel = stringResource(R.string.pc_mirror_backspace)
-
-            // Every letter reaches the PC as it's typed. The field keeps what was
-            // typed so the keyboard can autocorrect; a correction goes over as
-            // Backspaces and the new word.
-            fun type(next: TextFieldValue) {
-                val diff = typingDiff(typed.text, next.text)
-                repeat(diff.backspaces) { core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("backspace")) }
-                if (diff.added.isNotEmpty()) core.sendPcMirrorInput(pcId, MirrorInputEvent.Text(diff.added))
-                typed = next
-            }
-
-            fun pressEnter() {
-                core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("enter"))
-                typed = TextFieldValue("")
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (isFullScreen) {
-                            Modifier
-                                .background(Color(0xFF101216))
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        } else {
-                            Modifier
-                        },
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = typed,
-                    onValueChange = {
-                        type(it)
-                        if (isFullScreen) bumpOverlay()
-                    },
-                    placeholder = { Text(typePlaceholder) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { pressEnter() }),
-                    // Full screen puts the bar on black: light text, so what's typed shows.
-                    colors = if (isFullScreen) {
-                        OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            cursorColor = Color.White,
-                            focusedBorderColor = Color.White.copy(alpha = 0.7f),
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.3f),
-                            focusedPlaceholderColor = Color.White.copy(alpha = 0.55f),
-                            unfocusedPlaceholderColor = Color.White.copy(alpha = 0.55f),
-                        )
-                    } else {
-                        OutlinedTextFieldDefaults.colors()
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .focusRequester(keyboardFocusRequester)
-                        .semantics { contentDescription = typePlaceholder },
-                )
-                FilledTonalButton(
-                    onClick = { pressEnter() },
-                    modifier = Modifier.semantics { contentDescription = enterLabel },
-                ) {
-                    Text(enterLabel)
-                }
-                OutlinedButton(
-                    onClick = {
-                        val text = typed.text
-                        if (text.isEmpty()) {
-                            core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("backspace"))
-                        } else {
-                            // The last character goes from the field and the PC alike.
-                            val kept = text.substring(0, text.offsetByCodePoints(text.length, -1))
-                            type(TextFieldValue(kept, TextRange(kept.length)))
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier.semantics { contentDescription = backspaceLabel },
-                ) {
-                    Text("⌫")
-                }
-            }
+/** The Sound on phone switch under the PC's screen, with what it does to the PC. */
+@Composable
+private fun SoundOnPhoneRow(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(stringResource(R.string.pc_mirror_sound_on_phone), style = MaterialTheme.typography.bodyLarge)
+            Text(
+                stringResource(R.string.pc_mirror_sound_on_phone_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
+        // The whole row is the switch, for touch and for TalkBack.
+        Switch(checked = checked, onCheckedChange = null, colors = nectarSwitchColors())
+    }
+}
 
-        // Portrait action bar
-        if (!isFullScreen && watch == null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { core.remoteButton(pcId, "right", "click") },
-                    modifier = Modifier
-                        .weight(1f)
-                        .semantics { contentDescription = rightClickLabel },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                ) {
-                    FitLabel(rightClickLabel)
-                }
-                OutlinedButton(
-                    onClick = { core.sendPcMirrorInput(pcId, MirrorInputEvent.Key("recents")) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .semantics { contentDescription = taskViewLabel },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                ) {
-                    FitLabel(taskViewLabel)
-                }
-                FilledTonalButton(
-                    onClick = { showKeyboardBar = !showKeyboardBar },
-                    modifier = Modifier
-                        .weight(1f)
-                        .semantics { contentDescription = keyboardLabel },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                ) {
-                    FitLabel(keyboardLabel)
-                }
-                OutlinedButton(
-                    onClick = {
-                        highQuality = !highQuality
-                        reconnectTick++
-                    },
-                    modifier = Modifier.semantics { contentDescription = qualityA11yLabel },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                ) {
-                    FitLabel(qualityShortLabel)
-                }
+@Composable
+private fun pcMirrorResolutionLabel(resolution: Int): String = stringResource(
+    when (resolution) {
+        480 -> R.string.pc_mirror_quality_480p
+        1080 -> R.string.pc_mirror_quality_1080p
+        else -> R.string.pc_mirror_quality_720p
+    },
+)
+
+@Composable
+internal fun pcMirrorQualityLabel(resolution: Int, frameRate: Int): String =
+    pcMirrorResolutionLabel(resolution) + " · " + stringResource(R.string.pc_mirror_fps, frameRate)
+
+@Composable
+internal fun PcMirrorQualityPicker(
+    resolution: Int,
+    frameRate: Int,
+    onDismiss: () -> Unit,
+    onApply: (Int, Int) -> Unit,
+) {
+    var pendingResolution by rememberSaveable(resolution) { mutableIntStateOf(resolution) }
+    var pendingFrameRate by rememberSaveable(frameRate) { mutableIntStateOf(frameRate) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.pc_mirror_quality_desc, pcMirrorQualityLabel(pendingResolution, pendingFrameRate))) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PcMirrorResolutionChoices(pendingResolution) { pendingResolution = it }
+                PcMirrorFrameRateChoices(pendingFrameRate) { pendingFrameRate = it }
             }
+        },
+        confirmButton = {
+            TextButton(onClick = { onApply(pendingResolution, pendingFrameRate) }) {
+                Text(stringResource(R.string.action_done))
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
+    )
+}
+
+@Composable
+internal fun PcMirrorResolutionChoices(selected: Int, onSelect: (Int) -> Unit) {
+    StreamQualityChoices(
+        stringResource(R.string.webcam_resolution_label), SCREEN_RESOLUTIONS, selected, onSelect,
+    ) { pcMirrorResolutionLabel(it) }
+}
+
+@Composable
+internal fun PcMirrorFrameRateChoices(selected: Int, onSelect: (Int) -> Unit) {
+    StreamQualityChoices(
+        stringResource(R.string.pc_mirror_frame_rate), SCREEN_FRAME_RATES, selected, onSelect,
+    ) { stringResource(R.string.pc_mirror_fps, it) }
+}
+
+@Composable
+private fun StreamQualityChoices(
+    title: String,
+    choices: List<Int>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    label: @Composable (Int) -> String,
+) {
+    Text(title, style = MaterialTheme.typography.titleSmall)
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        choices.forEachIndexed { index, value ->
+            SegmentedButton(
+                selected = value == selected,
+                onClick = { onSelect(value) },
+                shape = SegmentedButtonDefaults.itemShape(index, choices.size),
+                modifier = Modifier.weight(1f),
+                icon = {},
+            ) { FitLabel(label(value)) }
         }
+    }
+}
+
+@Composable
+private fun ZoomInIcon() {
+    val color = LocalContentColor.current
+    Canvas(Modifier.size(28.dp).padding(3.dp)) {
+        val center = Offset(size.width * 0.42f, size.height * 0.42f)
+        val radius = size.minDimension * 0.28f
+        val strokeWidth = 1.8.dp.toPx()
+        drawCircle(color, radius, center, style = Stroke(strokeWidth))
+        val handleStart = center + Offset(radius * 0.71f, radius * 0.71f)
+        drawLine(color, handleStart, Offset(size.width * 0.87f, size.height * 0.87f), strokeWidth, StrokeCap.Round)
+        val half = radius * 0.48f
+        drawLine(color, center - Offset(half, 0f), center + Offset(half, 0f), strokeWidth, StrokeCap.Round)
+        drawLine(color, center - Offset(0f, half), center + Offset(0f, half), strokeWidth, StrokeCap.Round)
     }
 }
 
@@ -1673,55 +2769,336 @@ private fun ExpandCollapseIcon(
     isFullScreen: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val path = remember { Path() }
-    Canvas(modifier = modifier.size(18.dp)) {
-        val w = size.width
-        val h = size.height
-        val stroke = Stroke(
-            width = 1.9.dp.toPx(),
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round,
+    Icon(
+        painter = painterResource(NectarIcons.forFullScreen(isFullScreen)),
+        contentDescription = null,
+        tint = Color.White,
+        modifier = modifier.size(NectarIconSize.Md),
+    )
+}
+
+/**
+ * Full-screen Mouse mode pointer handler:
+ * - One finger drags the pointer relatively (scaled by visible width and speed, 16 ms throttle)
+ *   and pans a zoomed picture to keep the pointer inside its middle 80%.
+ * - Tap left-clicks at the pointer; double tap double-clicks.
+ * - Hold still for 400 ms then drag holds the left button (haptic tick on hold start).
+ * - Two fingers together scroll at the pointer; pinch zooms the picture (never the PC);
+ *   two-finger quick tap syncs the pointer and right-clicks.
+ * - Three fingers sideways switch screens, just as in Touch mode.
+ */
+private suspend fun PointerInputScope.mouseGestures(
+    pcId: String,
+    core: Core,
+    sensitivity: Float,
+    aspect: () -> Float,
+    getZoom: () -> PcZoom,
+    setZoom: (PcZoom) -> Unit,
+    getPointer: () -> PointerPos,
+    setPointer: (PointerPos) -> Unit,
+    onHoldingChange: (Boolean) -> Unit,
+    onHoldHaptic: () -> Unit,
+    onDismissHint: () -> Unit,
+    onStatus: (Core.RemoteAccess) -> Unit,
+    inputBlocked: () -> Boolean,
+    swipe: ScreenSwipeState,
+    pressRef: PressRef,
+) {
+    val tapSlop = viewConfiguration.touchSlop
+    val scrollStepPx = 16.dp.toPx().coerceAtLeast(1f)
+    val tapTimeoutMs = 280L
+
+    awaitEachGesture {
+        val cw = size.width.toFloat().coerceAtLeast(1f)
+        val ch = size.height.toFloat().coerceAtLeast(1f)
+        val viewport = PcMirrorMath.computeVideoViewport(cw, ch, aspect())
+
+        val first = awaitFirstDown(requireUnconsumed = false)
+        val downTime = SystemClock.uptimeMillis()
+        var maxPointers = 1
+        var totalMoved = 0f
+        var movedPastSlop = false
+        var holdDragging = false
+        var twoFingerGesture = false
+        var didTwoFingerScroll = false
+        var didPinch = false
+        var twoFingerKind = TwoFingerKind.Undecided
+        var spreadAtStart = 0f
+        var centroidAtStart = Offset.Zero
+        var scrollAccumX = 0f
+        var scrollAccumY = 0f
+        var threeFinger: ThreeFingerKind? = null
+        var thirdFingerLate = false
+        var swipeMoved = Offset.Zero
+        var swipeBegun = false
+        val swipeVelocity = VelocityTracker()
+        var lastMoveSentMs = 0L
+        var pendingMove = false
+        var lastFingerPos = first.position
+
+        val press = PcPress(
+            switching = inputBlocked,
+            onDown = {
+                val p = getPointer()
+                core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.DOWN, p.x, p.y))
+            },
+            onUp = {
+                val p = getPointer()
+                core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.UP, p.x, p.y))
+            },
         )
-        fun sx(v: Float) = (v / 24f) * w
-        fun sy(v: Float) = (v / 24f) * h
+        pressRef.press = press
 
-        path.rewind()
-        if (!isFullScreen) {
-            // Four outward corner brackets (expand to full screen)
-            path.moveTo(sx(4f), sy(9f))
-            path.lineTo(sx(4f), sy(4f))
-            path.lineTo(sx(9f), sy(4f))
-
-            path.moveTo(sx(15f), sy(4f))
-            path.lineTo(sx(20f), sy(4f))
-            path.lineTo(sx(20f), sy(9f))
-
-            path.moveTo(sx(20f), sy(15f))
-            path.lineTo(sx(20f), sy(20f))
-            path.lineTo(sx(15f), sy(20f))
-
-            path.moveTo(sx(9f), sy(20f))
-            path.lineTo(sx(4f), sy(20f))
-            path.lineTo(sx(4f), sy(15f))
-        } else {
-            // Four inward corner brackets (collapse full screen)
-            path.moveTo(sx(4f), sy(9f))
-            path.lineTo(sx(9f), sy(9f))
-            path.lineTo(sx(9f), sy(4f))
-
-            path.moveTo(sx(15f), sy(4f))
-            path.lineTo(sx(15f), sy(9f))
-            path.lineTo(sx(20f), sy(9f))
-
-            path.moveTo(sx(20f), sy(15f))
-            path.lineTo(sx(15f), sy(15f))
-            path.lineTo(sx(15f), sy(20f))
-
-            path.moveTo(sx(9f), sy(20f))
-            path.lineTo(sx(9f), sy(15f))
-            path.lineTo(sx(4f), sy(15f))
+        fun flushMove(force: Boolean) {
+            if (!pendingMove || !press.live()) return
+            val now = SystemClock.uptimeMillis()
+            if (force || MouseModeMath.shouldSendMove(now, lastMoveSentMs)) {
+                val p = getPointer()
+                core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.MOVE, p.x, p.y))
+                lastMoveSentMs = now
+                pendingMove = false
+            }
         }
-        drawPath(path = path, color = Color.White, style = stroke)
+
+        fun beginHoldDrag() {
+            holdDragging = true
+            onHoldingChange(true)
+            onHoldHaptic()
+            onDismissHint()
+            press.press()
+        }
+
+        try {
+            while (true) {
+                val waitingForHold = !movedPastSlop && !holdDragging && !twoFingerGesture &&
+                    threeFinger == null && press.live()
+                if (waitingForHold) {
+                    val waited = SystemClock.uptimeMillis() - downTime
+                    if (MouseModeMath.isHoldDragReady(waited, totalMoved, tapSlop)) {
+                        beginHoldDrag()
+                        continue
+                    }
+                }
+                val event = if (waitingForHold) {
+                    val waited = SystemClock.uptimeMillis() - downTime
+                    val remaining = (MouseModeMath.HOLD_DRAG_MS - waited).coerceAtLeast(1L)
+                    withTimeoutOrNull(remaining) { awaitPointerEvent() }
+                } else {
+                    awaitPointerEvent()
+                }
+                if (event == null) {
+                    val waited = SystemClock.uptimeMillis() - downTime
+                    if (MouseModeMath.isHoldDragReady(waited, totalMoved, tapSlop)) {
+                        beginHoldDrag()
+                    }
+                    continue
+                }
+
+                val changes = event.changes
+                var pressedCount = 0
+                var primaryChange: PointerInputChange? = null
+                for (i in 0 until changes.size) {
+                    val c = changes[i]
+                    if (c.pressed) {
+                        if (primaryChange == null) primaryChange = c
+                        pressedCount++
+                    }
+                }
+                if (pressedCount > maxPointers) {
+                    maxPointers = pressedCount
+                }
+
+                if (threeFinger == null && !thirdFingerLate && pressedCount >= 3) {
+                    val sinceFirst = changes[0].uptimeMillis - first.uptimeMillis
+                    val counts = ScreenSwipeMath.thirdFingerCounts(
+                        elapsedMs = sinceFirst,
+                        twoFingerUndecided = twoFingerKind == TwoFingerKind.Undecided,
+                        dragStarted = movedPastSlop || holdDragging,
+                    )
+                    if (counts) {
+                        threeFinger = ThreeFingerKind.Undecided
+                        if (!twoFingerGesture) {
+                            twoFingerGesture = true
+                            if (holdDragging) {
+                                holdDragging = false
+                                onHoldingChange(false)
+                            }
+                            press.release()
+                        }
+                    } else {
+                        thirdFingerLate = true
+                    }
+                }
+
+                if (threeFinger != null) {
+                    if (pressedCount == 0) {
+                        if (swipeBegun) swipe.end(swipeVelocity.calculateVelocity().x)
+                        break
+                    }
+                    val step = event.sharedMove()
+                    swipeMoved += step
+                    swipeVelocity.addPosition(changes[0].uptimeMillis, swipeMoved)
+                    if (threeFinger == ThreeFingerKind.Undecided) {
+                        threeFinger = ScreenSwipeMath.lock(swipeMoved.x, swipeMoved.y, tapSlop)
+                        if (threeFinger == ThreeFingerKind.Sideways) {
+                            swipeBegun = swipe.begin()
+                            if (swipeBegun) swipe.drag(swipeMoved.x)
+                        }
+                    } else if (swipeBegun) {
+                        swipe.drag(step.x)
+                    }
+                    for (i in 0 until changes.size) {
+                        changes[i].consume()
+                    }
+                    continue
+                }
+
+                if (pressedCount == 0 || primaryChange == null) {
+                    if (pendingMove) flushMove(force = true)
+                    if (holdDragging) {
+                        press.release()
+                    }
+                    break
+                }
+
+                if (pressedCount >= 2) {
+                    if (!twoFingerGesture) {
+                        twoFingerGesture = true
+                        if (pendingMove) flushMove(force = true)
+                        if (holdDragging) {
+                            holdDragging = false
+                            onHoldingChange(false)
+                        }
+                        press.release()
+                        spreadAtStart = event.calculateCentroidSize()
+                        centroidAtStart = event.calculateCentroid()
+                    }
+                    if (twoFingerKind == TwoFingerKind.Undecided) {
+                        val spread = event.calculateCentroidSize()
+                        val centroid = event.calculateCentroid()
+                        twoFingerKind = when {
+                            abs(spread - spreadAtStart) > tapSlop -> TwoFingerKind.Zoom
+                            (centroid - centroidAtStart).getDistance() > tapSlop -> TwoFingerKind.Scroll
+                            else -> TwoFingerKind.Undecided
+                        }
+                    }
+                    when (twoFingerKind) {
+                        TwoFingerKind.Zoom -> {
+                            val centroid = event.calculateCentroid()
+                            val pan = event.calculatePan()
+                            if (centroid.isSpecified && !swipe.awaitingFrame) {
+                                didPinch = true
+                                val nextZoom = PcMirrorMath.pinch(
+                                    zoom = getZoom(),
+                                    viewport = viewport,
+                                    focusX = centroid.x - pan.x,
+                                    focusY = centroid.y - pan.y,
+                                    factor = event.calculateZoom(),
+                                    panX = pan.x,
+                                    panY = pan.y,
+                                )
+                                setZoom(nextZoom)
+                                val clamped = MouseModeMath.clampPointerToVisible(getPointer(), nextZoom)
+                                if (clamped != getPointer()) {
+                                    setPointer(clamped)
+                                    pendingMove = true
+                                    flushMove(force = false)
+                                }
+                            }
+                        }
+                        TwoFingerKind.Scroll -> {
+                            val prev = primaryChange.previousPosition
+                            val cur = primaryChange.position
+                            val d = primaryChange.positionChange()
+                            totalMoved += hypot(d.x, d.y)
+                            scrollAccumY += (prev.y - cur.y) / scrollStepPx
+                            scrollAccumX += (cur.x - prev.x) / scrollStepPx
+                            if (abs(scrollAccumX) > 0.05f || abs(scrollAccumY) > 0.05f) {
+                                didTwoFingerScroll = true
+                                val sendDx = scrollAccumX.coerceIn(-10f, 10f)
+                                val sendDy = scrollAccumY.coerceIn(-10f, 10f)
+                                scrollAccumX = 0f
+                                scrollAccumY = 0f
+                                if (press.live()) {
+                                    val p = getPointer()
+                                    core.sendPcMirrorInput(
+                                        pcId,
+                                        MirrorInputEvent.Scroll(p.x, p.y, sendDx, sendDy),
+                                    )
+                                }
+                            }
+                        }
+                        TwoFingerKind.Undecided -> Unit
+                    }
+                    for (i in 0 until changes.size) {
+                        changes[i].consume()
+                    }
+                } else if (!twoFingerGesture) {
+                    val cur = primaryChange.position
+                    val d = cur - lastFingerPos
+                    lastFingerPos = cur
+                    val dist = hypot(d.x, d.y)
+                    totalMoved += dist
+
+                    val justStartedMoving = !movedPastSlop && !holdDragging && totalMoved > tapSlop
+                    if (justStartedMoving) {
+                        movedPastSlop = true
+                        onDismissHint()
+                    } else if (!movedPastSlop && !holdDragging &&
+                        MouseModeMath.isHoldDragReady(SystemClock.uptimeMillis() - downTime, totalMoved, tapSlop)
+                    ) {
+                        beginHoldDrag()
+                    }
+
+                    if ((movedPastSlop || holdDragging) && dist > 0f && press.live()) {
+                        val moveDx = if (justStartedMoving) cur.x - first.position.x else d.x
+                        val moveDy = if (justStartedMoving) cur.y - first.position.y else d.y
+                        val curZoom = getZoom()
+                        val nextPointer = MouseModeMath.movePointer(
+                            pos = getPointer(),
+                            dxPx = moveDx,
+                            dyPx = moveDy,
+                            viewportWidth = viewport.width,
+                            viewportHeight = viewport.height,
+                            zoomScale = curZoom.scale,
+                            sensitivity = sensitivity,
+                        )
+                        setPointer(nextPointer)
+                        val nextZoom = MouseModeMath.panToKeepPointer(curZoom, nextPointer)
+                        if (nextZoom != curZoom) {
+                            setZoom(nextZoom)
+                        }
+                        pendingMove = true
+                        flushMove(force = false)
+                    }
+                    for (i in 0 until changes.size) {
+                        changes[i].consume()
+                    }
+                }
+            }
+        } finally {
+            if (holdDragging) {
+                onHoldingChange(false)
+            }
+            press.release()
+            if (swipeBegun) swipe.abandon()
+            if (pressRef.press === press) pressRef.press = null
+        }
+
+        val elapsed = SystemClock.uptimeMillis() - downTime
+        if (twoFingerGesture && maxPointers == 2 && !didTwoFingerScroll && !didPinch && elapsed <= tapTimeoutMs) {
+            if (press.live()) {
+                val p = getPointer()
+                core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.MOVE, p.x, p.y))
+                core.remoteButton(pcId, "right", "click", onStatus)
+            }
+        } else if (maxPointers == 1 && !holdDragging && !movedPastSlop && elapsed <= tapTimeoutMs) {
+            if (press.live()) {
+                val p = getPointer()
+                core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.DOWN, p.x, p.y))
+                core.sendPcMirrorInput(pcId, MirrorInputEvent.Touch(TouchPhase.UP, p.x, p.y))
+            }
+        }
     }
 }
 
@@ -1747,3 +3124,10 @@ private fun createVideoDecoder(mime: String, preferSoftware: Boolean): MediaCode
     return MediaCodec.createDecoderByType(mime)
 }
 
+/** What [PcMirrorView] reads of its PC. */
+private data class PcViewInfo(val sendsSound: Boolean, val online: Boolean) {
+    companion object {
+        fun of(pc: app.nectarlink.android.core.Device?) =
+            PcViewInfo(sendsSound = pc?.has(PcViewerSound.CAPABILITY) == true, online = pc?.online == true)
+    }
+}

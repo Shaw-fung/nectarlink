@@ -105,7 +105,7 @@ FocusScope {
 
     readonly property var stepSubtitles: [
         qsTr("Your Android phone and your PC, working together on your local network."),
-        qsTr("No accounts, no cloud servers, and no telemetry."),
+        qsTr("No accounts and no cloud servers. Only an anonymous daily count, which you can turn off."),
         qsTr("Get the Android app from GitHub Releases or install the APK over USB."),
         qsTr("Scan the QR code from the NectarLink Android app, or pick your phone from nearby devices."),
         qsTr("Safe features are on by default. Higher-trust access stays off until you turn it on."),
@@ -186,11 +186,15 @@ FocusScope {
 
     readonly property string doctorSummaryLabel: {
         if (AppController.doctorBusy)
-            return qsTr("Checking firewall and local network...")
+            return Qt.platform.os === "osx"
+                ? qsTr("Checking the local network...")
+                : qsTr("Checking firewall and local network...")
         if (parsedDoctorChecks.length === 0)
-            return Qt.platform.os === "linux"
-                ? qsTr("Run a quick check to verify your firewall and local discovery.")
-                : qsTr("Run a quick check to verify Windows Firewall and local discovery.")
+            return Qt.platform.os === "windows"
+                ? qsTr("Run a quick check to verify Windows Firewall and local discovery.")
+                : Qt.platform.os === "osx"
+                    ? qsTr("Run a quick check to verify the network and local discovery.")
+                    : qsTr("Run a quick check to verify your firewall and local discovery.")
         let problems = 0
         for (let i = 0; i < parsedDoctorChecks.length; i++) {
             if (parsedDoctorChecks[i].outcome !== "ok")
@@ -766,9 +770,8 @@ FocusScope {
 
                                                 Icon {
                                                     anchors.centerIn: parent
-                                                    path: modelData.icon
-                                                    width: 18
-                                                    height: 18
+                                                    name: modelData.icon
+                                                    size: 20
                                                     color: Theme.primaryContainerContent
                                                 }
                                             }
@@ -818,10 +821,9 @@ FocusScope {
                                     spacing: 10
 
                                     Icon {
-                                        path: walkthrough.hasPairedDevice ? Icons.check : Icons.phone
-                                        width: 16
-                                        height: 16
-                                        color: walkthrough.hasPairedDevice ? Qt.rgba(0.22, 0.80, 0.48, 1.0) : Theme.primary
+                                        name: walkthrough.hasPairedDevice ? Icons.check : Icons.phone
+                                        size: 18
+                                        color: Theme.primary
                                     }
 
                                     Txt {
@@ -852,8 +854,14 @@ FocusScope {
                                     },
                                     {
                                         icon: Icons.shield,
-                                        title: qsTr("Hardware-backed device keys"),
-                                        body: qsTr("Device keys are protected by Windows DPAPI and the Android Keystore.")
+                                        title: Qt.platform.os === "linux"
+                                            ? qsTr("Device keys stay on your devices")
+                                            : qsTr("Hardware-backed device keys"),
+                                        body: Qt.platform.os === "windows"
+                                            ? qsTr("Device keys are protected by Windows DPAPI and the Android Keystore.")
+                                            : Qt.platform.os === "osx"
+                                                ? qsTr("Device keys are protected by the login Keychain and the Android Keystore.")
+                                                : qsTr("This PC's key is in a file only your account can read. The phone's is protected by the Android Keystore.")
                                     },
                                     {
                                         icon: Icons.wifi,
@@ -889,9 +897,8 @@ FocusScope {
 
                                             Icon {
                                                 anchors.centerIn: parent
-                                                path: modelData.icon
-                                                width: 18
-                                                height: 18
+                                                name: modelData.icon
+                                                size: 20
                                                 color: Theme.primaryContainerContent
                                             }
                                         }
@@ -946,9 +953,8 @@ FocusScope {
                                         spacing: 10
 
                                         Icon {
-                                            path: Icons.download
-                                            width: 18
-                                            height: 18
+                                            name: Icons.download
+                                            size: 20
                                             color: Theme.primary
                                         }
 
@@ -978,7 +984,7 @@ FocusScope {
                                             variant: "tonal"
                                             size: "sm"
                                             Accessible.name: qsTr("Open Android release page in browser")
-                                            onClicked: Qt.openUrlExternally("https://github.com/thtbee/nectarlink/releases/latest")
+                                            onClicked: Links.open("latestRelease")
                                         }
 
                                         Button {
@@ -1026,9 +1032,8 @@ FocusScope {
                                         spacing: 10
 
                                         Icon {
-                                            path: Icons.terminal
-                                            width: 18
-                                            height: 18
+                                            name: Icons.terminal
+                                            size: 20
                                             color: Theme.primary
                                         }
 
@@ -1113,10 +1118,9 @@ FocusScope {
                                     spacing: 10
 
                                     Icon {
-                                        path: Icons.check
-                                        width: 16
-                                        height: 16
-                                        color: Qt.rgba(0.22, 0.80, 0.48, 1.0)
+                                        name: Icons.check
+                                        size: 18
+                                        color: Theme.primary
                                     }
 
                                     Txt {
@@ -1202,9 +1206,8 @@ FocusScope {
                                                     spacing: 10
 
                                                     Icon {
-                                                        path: Icons.check
-                                                        width: 14
-                                                        height: 14
+                                                        name: Icons.check
+                                                        size: 16
                                                         color: Theme.primary
                                                     }
 
@@ -1265,9 +1268,8 @@ FocusScope {
                                                     spacing: 10
 
                                                     Icon {
-                                                        path: Icons.lock
-                                                        width: 14
-                                                        height: 14
+                                                        name: Icons.lock
+                                                        size: 16
                                                         color: Theme.surfaceContentVariant
                                                     }
 
@@ -1450,9 +1452,8 @@ FocusScope {
 
                                         Icon {
                                             anchors.centerIn: parent
-                                            path: Icons.bell
-                                            width: 18
-                                            height: 18
+                                            name: Icons.bell
+                                            size: 20
                                             color: Theme.primaryContainerContent
                                         }
                                     }
@@ -1463,13 +1464,15 @@ FocusScope {
 
                                         Txt {
                                             Layout.fillWidth: true
-                                            text: Qt.platform.os === "linux" ? qsTr("Desktop notifications") : qsTr("Windows notifications")
+                                            text: Qt.platform.os === "windows" ? qsTr("Windows notifications") : qsTr("Desktop notifications")
                                             role: "title"
                                         }
 
                                         Txt {
                                             Layout.fillWidth: true
-                                            text: AppController.toastsEnabled
+                                            text: Qt.platform.os === "osx"
+                                                ? qsTr("macOS asks the first time NectarLink shows one. Change it any time in System Settings › Notifications.")
+                                                : AppController.toastsEnabled
                                                 ? (Qt.platform.os === "linux"
                                                     ? qsTr("Enabled in desktop notification settings.")
                                                     : qsTr("Enabled in Windows Settings."))
@@ -1532,9 +1535,8 @@ FocusScope {
 
                                         Icon {
                                             anchors.centerIn: parent
-                                            path: Icons.power
-                                            width: 18
-                                            height: 18
+                                            name: Icons.power
+                                            size: 20
                                             color: Theme.primaryContainerContent
                                         }
                                     }
@@ -1545,13 +1547,15 @@ FocusScope {
 
                                         Txt {
                                             Layout.fillWidth: true
-                                            text: Qt.platform.os === "linux" ? qsTr("Start at login") : qsTr("Start with Windows")
+                                            text: Qt.platform.os === "windows" ? qsTr("Start with Windows") : qsTr("Start at login")
                                             role: "title"
                                         }
 
                                         Txt {
                                             Layout.fillWidth: true
-                                            text: qsTr("Keep NectarLink ready in the system tray when you sign in.")
+                                            text: Qt.platform.os === "osx"
+                                                ? qsTr("Keep NectarLink ready in the menu bar when you log in.")
+                                                : qsTr("Keep NectarLink ready in the system tray when you sign in.")
                                             role: "caption"
                                             color: Theme.surfaceContentVariant
                                             wrapMode: Text.WordWrap
@@ -1559,7 +1563,7 @@ FocusScope {
                                     }
 
                                     Toggle {
-                                        label: Qt.platform.os === "linux" ? qsTr("Start at login") : qsTr("Start with Windows")
+                                        label: Qt.platform.os === "windows" ? qsTr("Start with Windows") : qsTr("Start at login")
                                         checked: Preferences.startWithWindows
                                         onToggled: next => Preferences.startWithWindows = next
                                     }
@@ -1596,9 +1600,8 @@ FocusScope {
 
                                             Icon {
                                                 anchors.centerIn: parent
-                                                path: Icons.bolt
-                                                width: 18
-                                                height: 18
+                                                name: Icons.bolt
+                                                size: 20
                                                 color: Theme.primaryContainerContent
                                             }
                                         }
@@ -1609,7 +1612,9 @@ FocusScope {
 
                                             Txt {
                                                 Layout.fillWidth: true
-                                                text: qsTr("Firewall and network check")
+                                                text: Qt.platform.os === "osx"
+                                                    ? qsTr("Network check")
+                                                    : qsTr("Firewall and network check")
                                                 role: "title"
                                             }
 
@@ -1692,9 +1697,8 @@ FocusScope {
 
                                             Icon {
                                                 anchors.centerIn: parent
-                                                path: modelData.icon
-                                                width: 18
-                                                height: 18
+                                                name: modelData.icon
+                                                size: 20
                                                 color: Theme.primaryContainerContent
                                             }
                                         }
@@ -1756,8 +1760,8 @@ FocusScope {
 
             Button {
                 text: walkthrough.step === walkthrough.totalSteps - 1
-                    ? "Done"
-                    : (walkthrough.step === 0 ? qsTr("Get started") : "Next")
+                    ? qsTr("Done")
+                    : (walkthrough.step === 0 ? qsTr("Get started") : qsTr("Next"))
                 iconPath: walkthrough.step === walkthrough.totalSteps - 1 ? Icons.check : Icons.chevronRight
                 variant: "fill"
                 size: "md"

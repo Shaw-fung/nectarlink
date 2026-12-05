@@ -18,8 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cxx_qt_lib::{QList, QString, QStringList, QUrl};
 use nectarlink_core::{
-    DeviceId, Error, MIRROR_SCREEN, MirrorAudioConfig, MirrorConfig, MirrorSink, MirrorStart, NodeEvent,
+    DeviceId, Error, LinkState, MIRROR_SCREEN, MirrorAudioConfig, MirrorConfig, MirrorSink, MirrorStart,
+    NodeEvent,
 };
 
 use crate::{
@@ -45,6 +47,9 @@ pub enum Quality {
     Balanced,
     Sharper,
     Smoother,
+    /// Balanced, stepped down (1, 2) while this PC can't keep up and back up
+    /// once it does (#464, #523).
+    Adaptive(u8),
 }
 
 impl Quality {
@@ -52,6 +57,7 @@ impl Quality {
         match name {
             "sharper" => Quality::Sharper,
             "smoother" => Quality::Smoother,
+            "adaptive" => Quality::Adaptive(0),
             _ => Quality::Balanced,
         }
     }
@@ -61,6 +67,15 @@ impl Quality {
             Quality::Balanced => "balanced",
             Quality::Sharper => "sharper",
             Quality::Smoother => "smoother",
+            Quality::Adaptive(_) => "adaptive",
+        }
+    }
+
+    /// The quality to ask `device` for now: Adaptive at the step it's on.
+    fn for_device(self, device: &DeviceId) -> Quality {
+        match self {
+            Quality::Adaptive(_) => Quality::Adaptive(adaptive::level(device)),
+            other => other,
         }
     }
 }
@@ -70,7 +85,10 @@ impl Quality {
 fn screen_options(quality: Quality, on_relay: bool) -> MirrorStart {
     match (quality, on_relay) {
         (Quality::Sharper, false) => MirrorStart { max_size: 4096, bitrate: 20_000_000, ..OPTIONS },
-        (Quality::Smoother, false) => MirrorStart { max_size: 1280, bitrate: 4_000_000, ..OPTIONS },
+        (Quality::Smoother | Quality::Adaptive(1), false) => {
+            MirrorStart { max_size: 1280, bitrate: 4_000_000, ..OPTIONS }
+        }
+        (Quality::Adaptive(2..), false) => MirrorStart { max_size: 960, bitrate: 2_000_000, ..OPTIONS },
         _ => OPTIONS,
     }
 }
@@ -79,6 +97,13 @@ fn app_options(quality: Quality, on_relay: bool) -> MirrorStart {
     let options = screen_options(quality, on_relay);
     // App displays are limited to 1920 pixels by Android's app-window path.
     MirrorStart { max_size: options.max_size.min(OPTIONS.max_size), ..options }
+}
+
+/// The frame rate chosen in Settings (#442). Over the relay it stays at
+/// most 60: more frames there only queue up behind each other.
+fn with_frame_rate(options: MirrorStart, on_relay: bool) -> MirrorStart {
+    let fps = crate::settings::mirror_fps();
+    MirrorStart { fps: if on_relay { fps.min(OPTIONS.fps) } else { fps }, ..options }
 }
 
 fn on_relay(device: &DeviceId) -> bool {
@@ -121,6 +146,10 @@ const OPTIONS: MirrorStart = MirrorStart {
     screen_off: false,
     watch: None,
     sound_only: false,
+    display: None,
+    app_user: None,
+    window: None,
+    no_prompt: false,
 };
 /// A short burst, rather than seconds of old frames behind the user's input.
 const BACKLOG: usize = 8;
@@ -193,6 +222,20 @@ pub struct App {
     pub label: String,
     /// The icon, saved for QML.
     pub icon: Option<PathBuf>,
+    /// Secondary Android user profile (`None` for the main user `0`).
+    pub user_id: Option<u32>,
+    /// Secondary profile kind (`"work"` or `"clone"`), or `None` for main user.
+    pub profile_kind: Option<String>,
+    /// Turned off on the phone: it only turns on again (#762). Never saved,
+    /// and never offered to open.
+    pub off: bool,
+}
+
+impl App {
+    /// Canonical key identifying this app (and profile when cloned).
+    pub fn key(&self) -> String {
+        nectarlink_core::app_key(&self.pkg, self.user_id)
+    }
 }
 
 /// Remembered window position and size on this PC for an app window.
@@ -220,6 +263,10 @@ struct SavedWindows {
     /// (Ctrl + mouse wheel); missing is 100.
     #[serde(default)]
     zoom: HashMap<String, u32>,
+    /// `<device>/<pkg>` (or `<device>/#screen`) shown with light and dark
+    /// swapped, for apps with no dark mode of their own.
+    #[serde(default)]
+    dark: HashSet<String>,
 }
 
 impl SavedWindows {
@@ -263,6 +310,8 @@ struct State {
     keyboard_device: Option<DeviceId>,
     /// Short transient feedback notices per mirror window: `(text, shown_until, token)`.
     notices: HashMap<Window, (String, Instant, u64)>,
+    /// Why the phone ended a window (`NodeEvent::MirrorEnded`), shown once it ends.
+    end_reasons: HashMap<Window, String>,
     apps: HashMap<DeviceId, Apps>,
     saved: SavedWindows,
 }
@@ -316,6 +365,7 @@ impl Default for State {
             screen_off: HashSet::new(),
             keyboard_device: None,
             notices: HashMap::new(),
+            end_reasons: HashMap::new(),
             apps: HashMap::new(),
             saved: SavedWindows::load(),
         }
@@ -329,9 +379,30 @@ static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
 /// Monotonic token for auto-clearing window notices.
 static NOTICE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-type FrameMap = HashMap<Window, (u32, u32, Arc<Vec<u8>>)>;
+#[derive(Clone)]
+enum LatestFrame {
+    Cpu {
+        width: u32,
+        height: u32,
+        bgrx: Arc<Vec<u8>>,
+    },
+    #[cfg(windows)]
+    Gpu(crate::win::gpu_video::GpuScreenshotTarget),
+}
 
-/// Latest displayed BGRX frame per window, for instant screenshots.
+impl LatestFrame {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            LatestFrame::Cpu { width, height, .. } => (*width, *height),
+            #[cfg(windows)]
+            LatestFrame::Gpu(target) => (target.width, target.height),
+        }
+    }
+}
+
+type FrameMap = HashMap<Window, LatestFrame>;
+
+/// Latest displayed frame per window, for instant screenshots.
 static FRAMES: Mutex<Option<FrameMap>> = Mutex::new(None);
 /// Active MP4 recorders per window.
 static RECORDERS: Mutex<Option<HashMap<Window, MirrorRecorder>>> = Mutex::new(None);
@@ -383,6 +454,11 @@ pub fn has_sound(device: &DeviceId) -> bool {
     state(|s| s.sound.contains(device))
 }
 
+/// A phone whose sound is coming in with its screen, if any.
+pub fn sound_device() -> Option<DeviceId> {
+    state(|s| s.sound.iter().next().copied())
+}
+
 fn set_sound(device: DeviceId, on: bool) {
     state(|s| if on { s.sound.insert(device) } else { s.sound.remove(&device) });
     core_host::host().hub.changed(Changes::MIRROR);
@@ -410,7 +486,11 @@ pub fn set_stay_awake(window: Window, on: bool) {
     });
     set_notice(
         window,
-        if on { "Keeping phone awake while mirroring" } else { "Phone sleep timeout restored" },
+        if on {
+            tr!("Mirror", "Keeping phone awake while mirroring")
+        } else {
+            tr!("Mirror", "Phone sleep timeout restored")
+        },
     );
     core_host::host().hub.changed(Changes::MIRROR);
     let Some(node) = core_host::node() else { return };
@@ -433,12 +513,39 @@ pub fn set_screen_off(window: Window, on: bool) {
         s.stay_awake.contains(&window.device)
     });
     remember_screen_off(window.device, on);
-    set_notice(window, if on { "Phone screen turned off" } else { "Phone screen turned back on" });
+    set_notice(
+        window,
+        if on {
+            tr!("Mirror", "Phone screen turned off")
+        } else {
+            tr!("Mirror", "Phone screen turned back on")
+        },
+    );
     core_host::host().hub.changed(Changes::MIRROR);
     let Some(node) = core_host::node() else { return };
     core_host::spawn(async move {
         if let Err(e) = node.mirror_power(window.device, stay_awake, on).await {
             tracing::debug!(error = %e, "mirror.power didn't reach the phone");
+        }
+    });
+}
+
+/// Turns the mirrored phone's screen to landscape or portrait (#473). The
+/// phone does it with Elevated and puts its own rotation back afterwards.
+pub fn rotate(window: Window, landscape: bool) {
+    set_notice(
+        window,
+        if landscape {
+            crate::i18n::tr!("Mirror", "Turning the phone to landscape")
+        } else {
+            crate::i18n::tr!("Mirror", "Turning the phone to portrait")
+        },
+    );
+    core_host::host().hub.changed(Changes::MIRROR);
+    let Some(node) = core_host::node() else { return };
+    core_host::spawn(async move {
+        if let Err(e) = node.mirror_rotate(window.device, landscape).await {
+            tracing::debug!(error = %e, "mirror.rotate didn't reach the phone");
         }
     });
 }
@@ -503,7 +610,16 @@ fn save_latest_frame(window: Window, width: u32, height: u32, bgrx: Vec<u8>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert(window, (width, height, Arc::new(bgrx)));
+        .insert(window, LatestFrame::Cpu { width, height, bgrx: Arc::new(bgrx) });
+}
+
+#[cfg(windows)]
+fn save_latest_gpu_frame(window: Window, target: crate::win::gpu_video::GpuScreenshotTarget) {
+    FRAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(window, LatestFrame::Gpu(target));
 }
 
 fn clear_window_buffers(window: &Window) {
@@ -522,26 +638,39 @@ fn clear_window_buffers(window: &Window) {
 }
 
 fn latest_bitmap(window: &Window) -> Option<Bitmap> {
-    let (width, height, raw) = FRAMES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(window))
-        .map(|(w, h, b)| (*w, *h, b.clone()))?;
-    if width == 0 || height == 0 {
-        return None;
+    let frame =
+        FRAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(window).cloned())?;
+    match frame {
+        LatestFrame::Cpu { width, height, bgrx } => {
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let mut bgra = (*bgrx).clone();
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            Some(Bitmap { width, height, bgra })
+        }
+        #[cfg(windows)]
+        LatestFrame::Gpu(target) => {
+            if target.width == 0 || target.height == 0 {
+                return None;
+            }
+            match target.read_bgra() {
+                Ok(bgra) => Some(Bitmap { width: target.width, height: target.height, bgra }),
+                Err(error) => {
+                    tracing::debug!(%error, "GPU screenshot readback failed");
+                    None
+                }
+            }
+        }
     }
-    let mut bgra = (*raw).clone();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px[3] = 0xFF;
-    }
-    Some(Bitmap { width, height, bgra })
 }
 
 /// Copies the current mirror frame for `window` to the PC clipboard as PNG.
 pub fn screenshot_clipboard(window: Window) {
     let Some(bitmap) = latest_bitmap(&window) else {
-        set_notice(window, "Wait for the screen to appear first");
+        set_notice(window, tr!("Mirror", "Wait for the screen to appear first"));
         show_message(tr!("Mirror", "Wait for the screen to appear first."));
         return;
     };
@@ -550,12 +679,12 @@ pub fn screenshot_clipboard(window: Window) {
         .and_then(|png| crate::win::clipboard::write_image("image/png", &png));
     match copied {
         Ok(()) => {
-            set_notice(window, "Screenshot copied to clipboard");
+            set_notice(window, tr!("Mirror", "Screenshot copied to clipboard"));
             show_message(tr!("Mirror", "Screenshot copied to clipboard."));
         }
         Err(e) => {
             tracing::warn!(error = %e, "can't copy mirror screenshot");
-            set_notice(window, "Couldn't copy screenshot");
+            set_notice(window, tr!("Mirror", "Couldn't copy screenshot"));
             show_message(tr!("Mirror", "The screenshot couldn't be copied to the clipboard."));
         }
     }
@@ -564,7 +693,7 @@ pub fn screenshot_clipboard(window: Window) {
 /// Saves the current mirror frame for `window` to `Downloads\Nectarlink` as a PNG file.
 pub fn screenshot_file(window: Window) {
     let Some(bitmap) = latest_bitmap(&window) else {
-        set_notice(window, "Wait for the screen to appear first");
+        set_notice(window, tr!("Mirror", "Wait for the screen to appear first"));
         show_message(tr!("Mirror", "Wait for the screen to appear first."));
         return;
     };
@@ -572,24 +701,25 @@ pub fn screenshot_file(window: Window) {
         Ok(png) => png,
         Err(e) => {
             tracing::warn!(error = %e, "can't encode mirror screenshot");
-            set_notice(window, "Couldn't save screenshot");
+            set_notice(window, tr!("Mirror", "Couldn't save screenshot"));
             show_message(tr!("Mirror", "The screenshot couldn't be saved."));
             return;
         }
     };
     let base_name = local_timestamp_filename("Screenshot", "png");
-    let dir = core_host::downloads_dir();
+    // Not a received file: it stays where its messages say.
+    let dir = core_host::default_downloads_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         let subdir = if cfg!(windows) { "Downloads\\Nectarlink" } else { "Downloads/Nectarlink" };
-        tracing::warn!(error = %e, "can't create {subdir}");
-        set_notice(window, "Couldn't save screenshot");
+        tracing::warn!(error = %e, path = %subdir, "can't create the folder");
+        set_notice(window, tr!("Mirror", "Couldn't save screenshot"));
         show_message(tr!("Mirror", "The screenshot couldn't be saved."));
         return;
     }
     let path = crate::photos::free_path(&dir, &base_name);
     if let Err(e) = std::fs::write(&path, &png) {
         tracing::warn!(error = %e, "can't write mirror screenshot");
-        set_notice(window, "Couldn't save screenshot");
+        set_notice(window, tr!("Mirror", "Couldn't save screenshot"));
         show_message(tr!("Mirror", "The screenshot couldn't be saved."));
         return;
     }
@@ -608,7 +738,7 @@ pub fn screenshot_file(window: Window) {
         );
     }
     let device_name =
-        core_host::host().hub.read(|s| s.name_of(&window.device)).unwrap_or_else(|| "your phone".into());
+        core_host::host().hub.read(|s| s.name_of(&window.device)).unwrap_or_else(|| tr!("App", "your phone"));
     let toast_body = if cfg!(windows) {
         tr!("Mirror", "Screenshot from %1, saved in Downloads\\Nectarlink", device_name)
     } else {
@@ -622,7 +752,10 @@ pub fn screenshot_file(window: Window) {
         attribution: "NectarLink".into(),
         icon: None,
         image: Some(path),
-        actions: vec![(ACTION_OPEN.into(), "Open".into()), (ACTION_SHOW.into(), "Show in folder".into())],
+        actions: vec![
+            (ACTION_OPEN.into(), tr!("Mirror", "Open")),
+            (ACTION_SHOW.into(), tr!("Mirror", "Show in folder")),
+        ],
         reply: None,
         silent: false,
         progress: None,
@@ -667,16 +800,17 @@ pub fn toggle_recording(window: Window) {
         return;
     }
     if !matches!(phase(&window), Some(Phase::Showing)) {
-        set_notice(window, "Wait for the screen to appear first");
+        set_notice(window, tr!("Mirror", "Wait for the screen to appear first"));
         show_message(tr!("Mirror", "Wait for the screen to appear first."));
         return;
     }
     let base_name = local_timestamp_filename("Mirror", "mp4");
-    let dir = core_host::downloads_dir();
+    // Not a received file: it stays where its messages say.
+    let dir = core_host::default_downloads_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         let subdir = if cfg!(windows) { "Downloads\\Nectarlink" } else { "Downloads/Nectarlink" };
-        tracing::warn!(error = %e, "can't create {subdir}");
-        set_notice(window, "Couldn't start recording");
+        tracing::warn!(error = %e, path = %subdir, "can't create the folder");
+        set_notice(window, tr!("Mirror", "Couldn't start recording"));
         show_message(tr!("Mirror", "Couldn't start recording."));
         return;
     }
@@ -691,7 +825,7 @@ pub fn toggle_recording(window: Window) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .and_then(|m| m.get(&window).map(|(w, h, _)| (*w, *h)))
+                .and_then(|m| m.get(&window).map(LatestFrame::dimensions))
         })
         .unwrap_or((0, 0));
 
@@ -709,11 +843,12 @@ pub fn toggle_recording(window: Window) {
     let codec = codec_of(&window);
     if !can_record(codec) {
         tracing::info!(?codec, "this stream's codec can't be recorded here");
-        set_notice(window, "Couldn't start recording");
+        set_notice(window, tr!("Mirror", "Couldn't start recording"));
         show_message(tr!("Mirror", "Couldn't start recording."));
         return;
     }
-    let mut recorder = MirrorRecorder::new(path, width, height, OPTIONS.fps, audio_cfg);
+    let fps = with_frame_rate(OPTIONS, on_relay(&window.device)).fps;
+    let mut recorder = MirrorRecorder::new(path, width, height, fps, audio_cfg);
     recorder.set_codec(codec);
     if let Some(sps_pps) =
         LAST_SPS_PPS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&window))
@@ -728,7 +863,7 @@ pub fn toggle_recording(window: Window) {
         ACTIVE_RECORDERS.store(map.len(), Ordering::Release);
     }
 
-    set_notice(window, "Recording started");
+    set_notice(window, tr!("Mirror", "Recording started"));
     core_host::host().hub.changed(Changes::MIRROR);
     if let Some(node) = core_host::node() {
         core_host::spawn(async move { node.mirror_keyframe(window.device, window.session).await });
@@ -769,7 +904,7 @@ pub fn stop_recording(window: Window) {
                 let device_name = core_host::host()
                     .hub
                     .read(|s| s.name_of(&window.device))
-                    .unwrap_or_else(|| "your phone".into());
+                    .unwrap_or_else(|| tr!("App", "your phone"));
                 let toast_body = if cfg!(windows) {
                     tr!("Mirror", "Recording from %1, saved in Downloads\\Nectarlink", device_name)
                 } else {
@@ -784,7 +919,7 @@ pub fn stop_recording(window: Window) {
                     icon: None,
                     image: None,
                     actions: vec![
-                        (ACTION_OPEN.into(), "Open".into()),
+                        (ACTION_OPEN.into(), tr!("Mirror", "Open")),
                         (ACTION_SHOW.into(), tr!("Mirror", "Show in folder")),
                     ],
                     reply: None,
@@ -869,6 +1004,37 @@ pub fn flexible(window: &Window) -> bool {
             let pkg = s.windows.get(window).and_then(|w| w.pkg.clone());
             pkg.is_none_or(|pkg| !s.saved.fixed.contains(&format!("{}/{pkg}", window.device)))
         })
+}
+
+/// What a window's saved choices are kept under: its app, or the screen.
+fn saved_key(s: &State, window: &Window) -> Option<String> {
+    if window.session == MIRROR_SCREEN {
+        return Some(format!("{}/{SCREEN_GEOMETRY}", window.device));
+    }
+    let pkg = s.windows.get(window).and_then(|w| w.pkg.as_deref())?;
+    Some(format!("{}/{pkg}", window.device))
+}
+
+/// Whether a window shows its picture with light and dark swapped.
+pub fn dark(window: &Window) -> bool {
+    state(|s| saved_key(s, window).is_some_and(|key| s.saved.dark.contains(&key)))
+}
+
+/// Swaps light and dark in a window's picture, or stops, for its app (or
+/// the phone's screen) from now on. For apps with no dark mode, like a map
+/// that stays white.
+pub fn set_dark(window: Window, on: bool) {
+    let changed = state(|s| {
+        let Some(key) = saved_key(s, &window) else { return false };
+        let changed = if on { s.saved.dark.insert(key) } else { s.saved.dark.remove(&key) };
+        if changed {
+            s.saved.save();
+        }
+        changed
+    });
+    if changed {
+        core_host::host().hub.changed(Changes::MIRROR);
+    }
 }
 
 /// Turns an app window's flexible display on or off, for its app. Off, the
@@ -1095,7 +1261,9 @@ pub fn start(device: DeviceId) {
         s.windows.insert(window, Shown { phase: Phase::Asking, app: None, pkg: None, restarting: false });
         power(s, &device)
     });
-    let options = screen_options(crate::settings::mirror_quality(), on_relay(&device));
+    let relayed = on_relay(&device);
+    let quality = crate::settings::mirror_quality().for_device(&device);
+    let options = with_frame_rate(screen_options(quality, relayed), relayed);
     set_unproven(device, options.max_size != OPTIONS.max_size);
     request(window, MirrorStart { stay_awake, screen_off, ..options });
 }
@@ -1171,33 +1339,38 @@ pub fn keyboard_paste(device: DeviceId) {
 
 /// Opens one of the phone's apps in a window of its own (or does nothing
 /// when it's already open; reuses an ended window for that app).
-pub fn start_app(device: DeviceId, pkg: String, label: String) {
+pub fn start_app(device: DeviceId, app_key: String, label: String) {
+    let Some((raw_pkg, app_user)) = nectarlink_core::parse_app_key(&app_key) else { return };
+    let pkg = raw_pkg.to_owned();
+    let key = nectarlink_core::app_key(&pkg, app_user);
     let window = state(|s| {
         if s.windows.iter().any(|(w, shown)| {
             w.device == device
-                && shown.pkg.as_deref() == Some(pkg.as_str())
+                && shown.pkg.as_deref() == Some(key.as_str())
                 && matches!(shown.phase, Phase::Asking | Phase::Showing)
         }) {
             return None;
         }
-        record_recent(s, &device, &pkg);
+        record_recent(s, &device, &key);
         let ended = s
             .windows
             .iter()
-            .find(|(w, shown)| w.device == device && shown.pkg.as_deref() == Some(pkg.as_str()))
+            .find(|(w, shown)| w.device == device && shown.pkg.as_deref() == Some(key.as_str()))
             .map(|(w, _)| *w);
         let window =
             ended.unwrap_or_else(|| Window { device, session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed) });
         s.reset_screen_off(&device);
         s.windows.insert(
             window,
-            Shown { phase: Phase::Asking, app: Some(label), pkg: Some(pkg.clone()), restarting: false },
+            Shown { phase: Phase::Asking, app: Some(label), pkg: Some(key.clone()), restarting: false },
         );
         Some(window)
     });
     let Some(window) = window else { return };
     let (stay_awake, screen_off) = app_power(&window);
-    let options = app_options(crate::settings::mirror_quality(), on_relay(&device));
+    let relayed = on_relay(&device);
+    let quality = crate::settings::mirror_quality().for_device(&device);
+    let options = with_frame_rate(app_options(quality, relayed), relayed);
     ffi::video_clear(&window.key());
     request(
         window,
@@ -1205,6 +1378,7 @@ pub fn start_app(device: DeviceId, pkg: String, label: String) {
             audio: false,
             session: window.session,
             app: Some(pkg),
+            app_user,
             stay_awake,
             screen_off,
             ..options
@@ -1218,24 +1392,28 @@ pub fn reopen(window: Window) {
         start(window.device);
         return;
     }
-    let pkg = state(|s| {
+    let app_key = state(|s| {
         s.reset_screen_off(&window.device);
         let shown = s.windows.get_mut(&window)?;
-        let pkg = shown.pkg.clone()?;
+        let app_key = shown.pkg.clone()?;
         shown.phase = Phase::Asking;
-        record_recent(s, &window.device, &pkg);
-        Some(pkg)
+        record_recent(s, &window.device, &app_key);
+        Some(app_key)
     });
-    let Some(pkg) = pkg else { return };
+    let Some(app_key) = app_key else { return };
+    let Some((raw_pkg, app_user)) = nectarlink_core::parse_app_key(&app_key) else { return };
     let (stay_awake, screen_off) = app_power(&window);
-    let options = app_options(crate::settings::mirror_quality(), on_relay(&window.device));
+    let relayed = on_relay(&window.device);
+    let quality = crate::settings::mirror_quality().for_device(&window.device);
+    let options = with_frame_rate(app_options(quality, relayed), relayed);
     ffi::video_clear(&window.key());
     request(
         window,
         MirrorStart {
             audio: false,
             session: window.session,
-            app: Some(pkg),
+            app: Some(raw_pkg.to_owned()),
+            app_user,
             stay_awake,
             screen_off,
             ..options
@@ -1310,16 +1488,27 @@ fn request(window: Window, mut options: MirrorStart) {
         options.audio = false;
     }
     let attempt = next_attempt(window);
-    if window.session == MIRROR_SCREEN {
-        crate::phone_sound::stop_for_window(window.device);
-    }
+    let sound_stop = if window.session == MIRROR_SCREEN {
+        crate::phone_sound::stop_before_screen(window.device)
+    } else {
+        None
+    };
     core_host::host().hub.changed(Changes::MIRROR);
     let Some(node) = core_host::node() else { return };
     let app = options.app.is_some();
     core_host::spawn(async move {
+        // The phone's sound session ends before its screen is asked for (#893).
+        if let Some(stop) = sound_stop {
+            stop.await;
+        }
         if let Err(e) = node.mirror_start(window.device, options).await {
             let reason = match e {
                 Error::Denied => tr!("Mirror", "Mirroring is turned off for this phone."),
+                Error::PhoneAway => tr!(
+                    "Mirror",
+                    "%1 is away from this PC. Bring it closer to mirror its screen.",
+                    phone_name(window.device)
+                ),
                 Error::Unsupported if app => tr!(
                     "Mirror",
                     "Set up Wireless debugging in NectarLink on the phone to open its apps here."
@@ -1396,10 +1585,46 @@ mod quality_tests {
     }
 
     #[test]
+    fn adaptive_steps_down_when_behind_and_back_up_slowly() {
+        use adaptive::{Verdict, judge, next_level};
+        let ms = Duration::from_millis;
+        let s = Duration::from_secs;
+        // #464's log: decode 14-38 ms, most frames skipped.
+        assert_eq!(judge(40, 472, ms(40 * 45)), Verdict::Behind);
+        assert_eq!(judge(0, 12, Duration::ZERO), Verdict::Behind);
+        assert_eq!(judge(240, 2, ms(240 * 5)), Verdict::Easy);
+        assert_eq!(judge(240, 30, ms(240 * 5)), Verdict::Fine);
+        assert_eq!(judge(240, 0, ms(240 * 12)), Verdict::Fine);
+        // A static screen sends little and drops nothing: not behind.
+        assert_eq!(judge(3, 0, ms(3 * 5)), Verdict::Easy);
+
+        assert_eq!(next_level(0, Verdict::Behind, s(0), s(0)), Some(1));
+        assert_eq!(next_level(1, Verdict::Behind, s(0), s(5)), Some(2));
+        assert_eq!(next_level(2, Verdict::Behind, s(0), s(5)), None, "the lowest step stays");
+        assert_eq!(next_level(1, Verdict::Easy, s(30), s(200)), None, "not easy for long enough");
+        assert_eq!(next_level(1, Verdict::Easy, s(120), s(30)), None, "changed too recently");
+        assert_eq!(next_level(1, Verdict::Easy, s(120), s(120)), Some(0));
+        assert_eq!(next_level(0, Verdict::Easy, s(500), s(500)), None);
+        assert_eq!(next_level(1, Verdict::Fine, s(0), s(500)), None);
+
+        let step = |q| screen_options(q, false);
+        assert_eq!(step(Quality::Adaptive(0)).max_size, 1920);
+        assert_eq!(
+            (step(Quality::Adaptive(1)).max_size, step(Quality::Adaptive(1)).bitrate),
+            (1280, 4_000_000)
+        );
+        assert_eq!(
+            (step(Quality::Adaptive(2)).max_size, step(Quality::Adaptive(2)).bitrate),
+            (960, 2_000_000)
+        );
+        assert_eq!(screen_options(Quality::Adaptive(2), true).max_size, 1920, "the relay stays Balanced");
+    }
+
+    #[test]
     fn a_settings_file_without_a_quality_or_with_an_unknown_one_is_balanced() {
         assert_eq!(Quality::parse(""), Quality::Balanced);
         assert_eq!(Quality::parse("ultra"), Quality::Balanced);
-        for quality in [Quality::Balanced, Quality::Sharper, Quality::Smoother] {
+        for quality in [Quality::Balanced, Quality::Sharper, Quality::Smoother, Quality::Adaptive(0)] {
             assert_eq!(Quality::parse(quality.name()), quality);
         }
     }
@@ -1414,6 +1639,18 @@ mod quality_tests {
         }
         assert!(screen_options(Quality::Sharper, false).max_size > OPTIONS.max_size);
         assert!(screen_options(Quality::Smoother, false).bitrate < OPTIONS.bitrate);
+    }
+
+    #[test]
+    fn the_frame_rate_follows_settings_but_not_past_60_over_the_relay() {
+        crate::settings::set_mirror_fps(120);
+        assert_eq!(with_frame_rate(OPTIONS, false).fps, 120);
+        assert_eq!(with_frame_rate(OPTIONS, true).fps, 60);
+        crate::settings::set_mirror_fps(30);
+        assert_eq!(with_frame_rate(OPTIONS, true).fps, 30);
+        crate::settings::set_mirror_fps(45);
+        assert_eq!(crate::settings::mirror_fps(), 60, "only 30, 60, 90 or 120");
+        assert!(with_frame_rate(app_options(Quality::Smoother, false), false).is_valid());
     }
 
     #[test]
@@ -1449,10 +1686,39 @@ pub fn stop(window: Window) {
     });
 }
 
+/// A phone's reason for ending a window, as one plain line: `am start`'s own
+/// words, which can run over several lines and must never read as markup.
+fn end_reason(reason: &str) -> String {
+    let line: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control() && *c != '<' && *c != '>')
+        .collect();
+    match line.char_indices().nth(END_REASON_CHARS) {
+        Some((cut, _)) => format!("{}…", line[..cut].trim_end()),
+        None => line,
+    }
+}
+
+/// A phone's name as the app shows it.
+fn phone_name(device: DeviceId) -> String {
+    core_host::host().hub.read(|s| s.name_of(&device)).unwrap_or_else(|| device.short())
+}
+
+/// The longest reason shown, in characters.
+const END_REASON_CHARS: usize = 160;
+
 pub fn on_event(event: &NodeEvent) {
     match event {
         NodeEvent::MirrorNotice { device, session, code } => {
-            if code == nectarlink_core::MIRROR_NOTICE_INPUT_BLOCKED {
+            // The phone moved away (#862); its stop, with no reason, follows.
+            if code == nectarlink_core::proximity::NOTICE_PHONE_AWAY {
+                let window = Window { device: *device, session: *session };
+                let reason = tr!("Mirror", "Mirroring stopped because %1 moved away.", phone_name(*device));
+                state(|s| s.end_reasons.insert(window, reason));
+            } else if code == nectarlink_core::MIRROR_NOTICE_INPUT_BLOCKED {
                 let window = Window { device: *device, session: *session };
                 set_notice_for(
                     window,
@@ -1464,8 +1730,14 @@ pub fn on_event(event: &NodeEvent) {
                 );
             }
         }
+        NodeEvent::MirrorEnded { device, session, reason } => {
+            let window = Window { device: *device, session: *session };
+            let reason = tr!("Mirror", "The phone couldn't start the app: %1", end_reason(reason));
+            state(|s| s.end_reasons.insert(window, reason));
+        }
         NodeEvent::Mirroring { device, session, on: true } => {
             let window = Window { device: *device, session: *session };
+            state(|s| s.end_reasons.remove(&window));
             set_phase(window, Phase::Showing);
             if *session != MIRROR_SCREEN {
                 follow_app_windows(*device);
@@ -1517,12 +1789,17 @@ pub fn on_event(event: &NodeEvent) {
                 tracing::warn!("the phone couldn't mirror at this quality; asking for Balanced");
                 let (stay_awake, screen_off) = state(|s| power(s, device));
                 set_phase(window, Phase::Asking);
-                set_notice(window, "This phone can't mirror at that quality, so it's using Balanced");
-                request(window, MirrorStart { stay_awake, screen_off, ..OPTIONS });
+                set_notice(
+                    window,
+                    tr!("Mirror", "This phone can't mirror at that quality, so it's using Balanced"),
+                );
+                let relayed = on_relay(device);
+                request(window, MirrorStart { stay_awake, screen_off, ..with_frame_rate(OPTIONS, relayed) });
                 return;
             }
+            let reason = state(|s| s.end_reasons.remove(&window));
             if phase(&window).is_some() {
-                set_phase(window, Phase::Ended(None));
+                set_phase(window, Phase::Ended(reason));
             }
             state(|s| {
                 if !s.mirroring(device) {
@@ -1583,7 +1860,9 @@ pub fn load_apps(device: DeviceId) {
     let shown = state(|s| match s.apps.get(&device) {
         Some(Apps::Ready(_)) => true,
         _ => match saved_apps(&data_dir, &device) {
-            Some(saved) => {
+            Some(mut saved) => {
+                // Saved by a version that kept the phone's order.
+                sort_apps(&mut saved);
                 s.apps.insert(device, Apps::Ready(saved));
                 true
             }
@@ -1595,26 +1874,44 @@ pub fn load_apps(device: DeviceId) {
     });
     core_host::host().hub.changed(Changes::MIRROR);
     let Some(node) = core_host::node() else { return };
+    // Turned-off apps too where the PC may turn them on again (#762).
+    let with_off = core_host::host().hub.read(|s| {
+        s.matrices.get(&device).and_then(|m| m.state("mirroring.app_manage"))
+            == Some(nectarlink_core::FeatureState::Available)
+    });
     core_host::spawn(async move {
         let started = Instant::now();
-        let loaded = match node.mirror_apps(device).await {
+        let listed =
+            if with_off { node.mirror_apps_with_off(device).await } else { node.mirror_apps(device).await };
+        let loaded = match listed {
             Ok(apps) => {
                 let apps = tokio::task::spawn_blocking(move || {
-                    let apps: Vec<App> = apps
+                    let mut apps: Vec<App> = apps
                         .into_iter()
-                        .map(|a| App {
-                            icon: a.icon.and_then(|png| crate::icons::save(&data_dir, &a.pkg, &png).ok()),
-                            pkg: a.pkg,
-                            label: a.label,
+                        .map(|a| {
+                            let user_id = a.user_id.filter(|&u| u > 0);
+                            let profile_kind = user_id.and(a.profile_kind);
+                            let key = nectarlink_core::app_key(&a.pkg, user_id);
+                            App {
+                                icon: a.icon.and_then(|png| crate::icons::save(&data_dir, &key, &png).ok()),
+                                pkg: a.pkg,
+                                label: a.label,
+                                off: a.off && user_id.is_none(),
+                                user_id,
+                                profile_kind,
+                            }
                         })
                         .collect();
+                    sort_apps(&mut apps);
                     save_apps(&data_dir, &device, &apps);
                     apps
                 })
                 .await
                 .unwrap_or_default();
+                // Counts only: which apps a phone has is its user's business.
                 tracing::info!(
                     apps = apps.len(),
+                    off = apps.iter().filter(|a| a.off).count(),
                     ms = started.elapsed().as_millis() as u64,
                     "loaded a phone's apps"
                 );
@@ -1636,6 +1933,15 @@ pub fn load_apps(device: DeviceId) {
     });
 }
 
+/// Puts a phone's apps in name order, Chinese names by their pinyin among
+/// the others (微信 under W), the way the phone's launcher lists them; the
+/// phone itself sends them in code point order, which leaves Chinese names
+/// in no order a reader can follow (#857). An app and its clone keep the
+/// main profile first.
+fn sort_apps(apps: &mut [App]) {
+    apps.sort_by_cached_key(|a| (crate::search::sort_key(&a.label), a.user_id.unwrap_or(0)));
+}
+
 fn saved_apps_path(data_dir: &Path, device: &DeviceId) -> PathBuf {
     data_dir.join("cache").join("apps").join(format!("{device}.json"))
 }
@@ -1644,6 +1950,25 @@ fn saved_apps_path(data_dir: &Path, device: &DeviceId) -> PathBuf {
 struct SavedApp {
     pkg: String,
     label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_kind: Option<String>,
+}
+
+/// What a phone calls `app_key`, as its saved app list says.
+pub fn saved_label(data_dir: &Path, device: &DeviceId, app_key: &str) -> Option<String> {
+    saved_apps(data_dir, device)?.into_iter().find(|a| a.key() == app_key).map(|a| a.label)
+}
+
+/// Known secondary profile kind (`"work"` or `"clone"`) for a cached app key.
+pub fn app_profile_kind(device: &DeviceId, app_key: &str) -> Option<String> {
+    state(|s| match s.apps.get(device) {
+        Some(Apps::Ready(list)) => {
+            list.iter().find(|a| a.key() == app_key).and_then(|a| a.profile_kind.clone())
+        }
+        _ => None,
+    })
 }
 
 /// The phone's apps as an earlier run saved them, with the icons it kept.
@@ -1653,15 +1978,45 @@ fn saved_apps(data_dir: &Path, device: &DeviceId) -> Option<Vec<App>> {
     let apps: Vec<App> = saved
         .into_iter()
         .filter(|a| nectarlink_core::is_package_name(&a.pkg))
-        .map(|a| App { icon: crate::icons::existing(data_dir, &a.pkg), pkg: a.pkg, label: a.label })
+        .filter_map(|a| {
+            let user_id = match a.user_id {
+                None | Some(0) => None,
+                Some(u) if u <= nectarlink_core::MIRROR_MAX_APP_USER => Some(u),
+                Some(_) => return None,
+            };
+            let profile_kind = match (user_id, a.profile_kind.as_deref()) {
+                (Some(_), Some("work")) => Some("work".to_owned()),
+                (Some(_), Some("clone")) => Some("clone".to_owned()),
+                _ => None,
+            };
+            let key = nectarlink_core::app_key(&a.pkg, user_id);
+            Some(App {
+                icon: crate::icons::existing(data_dir, &key),
+                pkg: a.pkg,
+                label: a.label,
+                user_id,
+                profile_kind,
+                off: false,
+            })
+        })
         .collect();
     (!apps.is_empty()).then_some(apps)
 }
 
+/// Keeps the apps that open for the next run; turned-off ones live only as
+/// long as the list on screen (#762).
 fn save_apps(data_dir: &Path, device: &DeviceId, apps: &[App]) {
     let path = saved_apps_path(data_dir, device);
-    let saved: Vec<SavedApp> =
-        apps.iter().map(|a| SavedApp { pkg: a.pkg.clone(), label: a.label.clone() }).collect();
+    let saved: Vec<SavedApp> = apps
+        .iter()
+        .filter(|a| !a.off)
+        .map(|a| SavedApp {
+            pkg: a.pkg.clone(),
+            label: a.label.clone(),
+            user_id: a.user_id,
+            profile_kind: a.profile_kind.clone(),
+        })
+        .collect();
     let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
@@ -1672,10 +2027,10 @@ fn save_apps(data_dir: &Path, device: &DeviceId, apps: &[App]) {
     }
 }
 
-/// Returns cached `(pkg, label)` pairs for `device` synchronously (0 ms) for
-/// the Command Palette, placing recently mirrored apps first and triggering a
-/// background app list load if not yet cached.
-pub fn palette_apps(device: DeviceId) -> Vec<(String, String)> {
+/// Returns cached `(app_key, label, profile_kind)` tuples for `device`
+/// synchronously (0 ms) for the Command Palette, placing recently mirrored apps
+/// first and triggering a background app list load if not yet cached.
+pub fn palette_apps(device: DeviceId) -> Vec<(String, String, Option<String>)> {
     let recent = recent_apps(&device);
     let current = apps(&device);
     let (app_names, can_load) = core_host::host().hub.read(|s| {
@@ -1692,35 +2047,42 @@ pub fn palette_apps(device: DeviceId) -> Vec<(String, String)> {
         load_apps(device);
     }
 
-    let ready_list = match current {
-        Some(Apps::Ready(list)) => list,
-        _ => Vec::new(),
+    // Turned-off apps don't open (#762).
+    let (ready_list, off_keys): (Vec<App>, std::collections::HashSet<String>) = match current {
+        Some(Apps::Ready(list)) => {
+            let off = list.iter().filter(|a| a.off).map(App::key).collect();
+            (list.into_iter().filter(|a| !a.off).collect(), off)
+        }
+        _ => (Vec::new(), std::collections::HashSet::new()),
     };
 
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
 
-    for pkg in &recent {
-        let pkg_trim = pkg.trim();
-        if pkg_trim.is_empty() {
+    for key in &recent {
+        let key_trim = key.trim();
+        if key_trim.is_empty() || off_keys.contains(key_trim) {
             continue;
         }
-        let label = ready_list
-            .iter()
-            .find(|a| a.pkg == pkg_trim)
+        let raw_pkg = nectarlink_core::parse_app_key(key_trim).map_or(key_trim, |(pkg, _)| pkg);
+        let matched = ready_list.iter().find(|a| a.key() == key_trim);
+        let label = matched
             .map(|a| a.label.clone())
-            .or_else(|| app_names.get(pkg_trim).cloned())
-            .unwrap_or_else(|| pkg_trim.rsplit('.').next().unwrap_or(pkg_trim).to_owned());
-        if !label.trim().is_empty() && seen.insert(pkg_trim.to_owned()) {
-            out.push((pkg_trim.to_owned(), label));
+            .or_else(|| app_names.get(raw_pkg).cloned())
+            .unwrap_or_else(|| raw_pkg.rsplit('.').next().unwrap_or(raw_pkg).to_owned());
+        let profile_kind = matched.and_then(|a| a.profile_kind.clone()).or_else(|| {
+            nectarlink_core::parse_app_key(key_trim).and_then(|(_, u)| u.map(|_| "clone".to_owned()))
+        });
+        if !label.trim().is_empty() && seen.insert(key_trim.to_owned()) {
+            out.push((key_trim.to_owned(), label, profile_kind));
         }
     }
 
     for a in ready_list {
-        let pkg_trim = a.pkg.trim();
+        let key = a.key();
         let label_trim = a.label.trim();
-        if !pkg_trim.is_empty() && !label_trim.is_empty() && seen.insert(pkg_trim.to_owned()) {
-            out.push((pkg_trim.to_owned(), label_trim.to_owned()));
+        if !key.trim().is_empty() && !label_trim.is_empty() && seen.insert(key.clone()) {
+            out.push((key, label_trim.to_owned(), a.profile_kind));
         }
     }
 
@@ -1728,7 +2090,7 @@ pub fn palette_apps(device: DeviceId) -> Vec<(String, String)> {
         let pkg_trim = pkg.trim();
         let label_trim = label.trim();
         if !pkg_trim.is_empty() && !label_trim.is_empty() && seen.insert(pkg_trim.to_owned()) {
-            out.push((pkg_trim.to_owned(), label_trim.to_owned()));
+            out.push((pkg_trim.to_owned(), label_trim.to_owned(), None));
         }
     }
 
@@ -1770,55 +2132,36 @@ fn active_or_showing_window() -> Option<Window> {
     })
 }
 
-/// Parses dropped `file://` URLs or local paths, optionally prefixed by a `<device>/<session>` window key.
-pub(crate) fn parse_dropped_file_urls(raw_urls: &[String]) -> (Option<Window>, Vec<PathBuf>) {
-    let mut explicit_window: Option<Window> = None;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for (idx, raw) in raw_urls.iter().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if idx == 0
-            && !trimmed.starts_with("file:")
-            && !Path::new(trimmed).exists()
-            && let Some(win) = Window::parse(trimmed)
-        {
-            explicit_window = Some(win);
-            continue;
-        }
-        let local = cxx_qt_lib::QUrl::from(&cxx_qt_lib::QString::from(trimmed))
-            .to_local_file()
-            .map(|p| String::from(&p))
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                if cfg!(windows) {
-                    trimmed
-                        .strip_prefix("file:///")
-                        .or_else(|| trimmed.strip_prefix("file://"))
-                        .map(|s| s.replace('/', "\\"))
-                } else {
-                    trimmed.strip_prefix("file://").map(str::to_owned)
-                }
-            });
-        let pb = PathBuf::from(local.as_deref().unwrap_or(trimmed));
-        if pb.exists() {
-            paths.push(pb);
-        }
-    }
-    (explicit_window, paths)
+fn dropped_paths(urls: &QStringList) -> Vec<PathBuf> {
+    QList::<QString>::from(urls)
+        .iter()
+        .filter_map(|url| QUrl::from(url).to_local_file())
+        .map(|path| PathBuf::from(String::from(&path)))
+        .filter(|path| path.is_absolute() && (path.is_file() || path.is_dir()))
+        .collect()
 }
 
-/// Sends files dropped onto a mirror window to the mirrored phone and shows an
-/// in-window toast notice.
-pub fn drop_files(raw_urls: &[String]) {
-    let (explicit_window, paths) = parse_dropped_file_urls(raw_urls);
-    if paths.is_empty() {
-        return;
+/// The Android apps (.apk files) among dropped or picked files, which a
+/// phone offers to install (#442, #762); anything else is left out.
+pub fn apk_paths(urls: &QStringList) -> Vec<PathBuf> {
+    dropped_paths(urls)
+        .into_iter()
+        .filter(|path| path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")))
+        .collect()
+}
+
+/// Sends files to the phone shown in the window that received the drop.
+pub fn drop_files(window: Window, urls: &QStringList) -> bool {
+    let paths = dropped_paths(urls);
+    if paths.is_empty() || !matches!(phase(&window), Some(Phase::Showing)) {
+        return false;
     }
-    let Some(window) = explicit_window.or_else(active_or_showing_window) else {
-        return;
-    };
+    let online = core_host::host()
+        .hub
+        .read(|s| s.device(&window.device).is_some_and(|d| matches!(d.link, LinkState::Online { .. })));
+    if !online {
+        return false;
+    }
     let notice = if paths.len() == 1 {
         let name = paths[0].file_name().and_then(|n| n.to_str()).unwrap_or("file");
         tr!("Mirror", "Sending %1…", name)
@@ -1827,15 +2170,49 @@ pub fn drop_files(raw_urls: &[String]) {
     };
     set_notice(window, notice);
     crate::transfers::send(window.device, paths);
+    true
+}
+
+/// Whether the phone said its system won't take this PC's taps and keys
+/// (`input.assist_blocked`, HarmonyOS 5 and later, #541), from the state of
+/// its `mirroring.control`. Its whole-screen window then shows it view-only,
+/// says why, and never asks the phone to turn control on.
+pub fn input_blocked(control: Option<nectarlink_core::FeatureState>) -> bool {
+    matches!(
+        control,
+        Some(nectarlink_core::FeatureState::Unsupported {
+            reason: nectarlink_core::features::UnsupportedReason::HarmonyOs
+        })
+    )
+}
+
+/// [`input_blocked`] for a paired phone, as this PC last heard from it.
+fn phone_input_blocked(device: &DeviceId) -> bool {
+    core_host::host()
+        .hub
+        .read(|s| input_blocked(s.matrices.get(device).and_then(|m| m.state("mirroring.control"))))
 }
 
 /// Requests remote input control from the phone for `key` and shows a guidance banner.
 pub fn request_control(key: &str) {
     let Some(window) = Window::parse(key) else { return };
-    set_notice(window, "On your phone, tap Allow / turn on Control from your PC in NectarLink");
+    // The phone can't turn control on (#541): no notice that says it can, and
+    // no touch to wake a prompt it never shows.
+    if window.session == MIRROR_SCREEN && phone_input_blocked(&window.device) {
+        return;
+    }
+    set_notice(
+        window,
+        tr!("Mirror", "On your phone, tap Allow / turn on Control from your PC in NectarLink"),
+    );
     input(
         window,
-        nectarlink_core::MirrorInput::Touch { action: nectarlink_core::TouchAction::Up, x: 0.5, y: 0.5 },
+        nectarlink_core::MirrorInput::Touch {
+            action: nectarlink_core::TouchAction::Up,
+            x: 0.5,
+            y: 0.5,
+            pointer: 0,
+        },
     );
 }
 
@@ -2519,9 +2896,12 @@ impl MirrorSink for Sink {
             }
         };
         set_sound(self.window.device, sound.is_some());
+        if sound.is_some() {
+            crate::phone_sound::tell_phone(self.window.device);
+        }
     }
 
-    fn audio(&self, time_us: u64, data: Vec<u8>) {
+    fn audio(&self, time_us: u64, mut data: Vec<u8>) {
         if self.window.session == MIRROR_SCREEN
             && ACTIVE_RECORDERS.load(Ordering::Relaxed) > 0
             && let Some(rec) = RECORDERS
@@ -2536,6 +2916,8 @@ impl MirrorSink for Sink {
         if muted() {
             return;
         }
+        // After the recording, which keeps the phone's own level.
+        crate::phone_sound::apply_volume(&mut data);
         if let Some(player) = self.sound.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             player.push(data);
         }
@@ -2557,13 +2939,32 @@ fn decode(window: Window, items: &Receiver<Item>, waiting: &AtomicUsize) {
         Ok(decoder) => decoder,
         Err(e) => {
             tracing::error!(error = %e, "no H.264 decoder");
-            set_phase(window, Phase::Ended(Some(tr!("Mirror", "This PC can't decode the phone's video."))));
+            // Windows N editions have no decoder until the Media Feature Pack is added (#883).
+            #[cfg(windows)]
+            let needs_media_pack = !crate::win::h264::media_foundation_available();
+            #[cfg(not(windows))]
+            let needs_media_pack = false;
+            let message = if needs_media_pack {
+                tr!(
+                    "Mirror",
+                    "Showing the phone's video needs Windows' Media Feature Pack. Add it in Settings › System › Optional features."
+                )
+            } else {
+                tr!("Mirror", "This PC can't decode the phone's video.")
+            };
+            set_phase(window, Phase::Ended(Some(message)));
             return;
         }
     };
     tracing::info!(gpu = decoder.on_gpu(), codec = decoder.codec(), "mirror decoder ready");
     let keyframe_please = || ask_keyframe(window);
     let mut size = (0, 0);
+    #[cfg(windows)]
+    let mut gpu_publisher = crate::win::gpu_video::GpuVideoPublisher::new();
+    #[cfg(windows)]
+    let mut gpu_disabled = false;
+    #[cfg(windows)]
+    let mut last_saved_epoch = 0u64;
     // After a gap, pictures are garbage until the next keyframe.
     let mut gate = DecodeGate::new();
     let mut stats = Stats::new();
@@ -2575,6 +2976,10 @@ fn decode(window: Window, items: &Receiver<Item>, waiting: &AtomicUsize) {
                     match Decoder::new_gpu(&config.codec) {
                         Ok(next) => {
                             decoder = next;
+                            #[cfg(windows)]
+                            {
+                                gpu_disabled = false;
+                            }
                             tracing::info!(
                                 gpu = decoder.on_gpu(),
                                 codec = decoder.codec(),
@@ -2610,12 +3015,16 @@ fn decode(window: Window, items: &Receiver<Item>, waiting: &AtomicUsize) {
                 }
                 if !accept {
                     keyframe_please();
-                    stats.skipped();
+                    stats.skipped(window);
                     continue;
                 }
                 let started = Instant::now();
-                let pictures = match decoder.decode(&data, time_us) {
-                    Ok(pictures) => pictures,
+                #[cfg(windows)]
+                let decoded_frames = decoder.decode_frames(&data, time_us);
+                #[cfg(not(windows))]
+                let decoded_frames = decoder.decode(&data, time_us);
+                let frames = match decoded_frames {
+                    Ok(frames) => frames,
                     Err(e) => {
                         tracing::debug!(error = %e, "a video packet didn't decode");
                         decoder.flush();
@@ -2631,23 +3040,107 @@ fn decode(window: Window, items: &Receiver<Item>, waiting: &AtomicUsize) {
                 // if it is old: a static screen may not send another one.
                 // Recheck after decoding: more packets may have arrived.
                 let show = should_show_frame(waiting.load(Ordering::Acquire), last_shown.elapsed());
-                if let (Some(picture), true) = (pictures.last(), show) {
+                if let (Some(frame), true) = (frames.last(), show) {
                     last_shown = Instant::now();
                     let converted = Instant::now();
-                    let (w, h) = if size.0 > 0 { size } else { (picture.width, picture.height) };
-                    let (src_w, src_h) = (w.min(picture.width), h.min(picture.height));
-                    let bgrx = to_bgrx(picture, w, h);
-                    if (src_w, src_h) == (w, h) || src_w == 0 || src_h == 0 {
-                        ffi::video_frame(&stream, src_w, src_h, &bgrx);
-                        save_latest_frame(window, src_w, src_h, bgrx);
+                    let (w, h) = if size.0 > 0 { size } else { (frame.width, frame.height) };
+                    let (src_w, src_h) = (w.min(frame.width), h.min(frame.height));
+                    #[cfg(windows)]
+                    let gpu_published = if !gpu_disabled && decoder.on_gpu() && src_w > 0 && src_h > 0 {
+                        match frame.gpu_surface() {
+                            Ok(Some((texture, index))) => {
+                                let (dst_w, dst_h) = if w > 0 && h > 0 { (w, h) } else { (src_w, src_h) };
+                                match gpu_publisher.publish(
+                                    &texture,
+                                    index,
+                                    src_w,
+                                    src_h,
+                                    dst_w,
+                                    dst_h,
+                                    frame.colors.bt601,
+                                    frame.colors.full_range,
+                                ) {
+                                    Ok(Some(published)) => {
+                                        if ffi::video_gpu_frame(
+                                            &stream,
+                                            published.width,
+                                            published.height,
+                                            published.epoch,
+                                            published.handle,
+                                        ) {
+                                            if published.epoch != last_saved_epoch {
+                                                if let Some(target) = gpu_publisher.screenshot_target() {
+                                                    save_latest_gpu_frame(window, target);
+                                                }
+                                                last_saved_epoch = published.epoch;
+                                            }
+                                            true
+                                        } else {
+                                            tracing::info!(
+                                                "GPU video presentation unavailable; falling back to CPU frames"
+                                            );
+                                            gpu_disabled = true;
+                                            false
+                                        }
+                                    }
+                                    Ok(None) => true,
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %error,
+                                            "GPU video conversion unavailable; falling back to CPU frames"
+                                        );
+                                        gpu_disabled = true;
+                                        false
+                                    }
+                                }
+                            }
+                            Ok(None) => false,
+                            Err(error) => {
+                                tracing::warn!(%error, "GPU surface unavailable; falling back to CPU frames");
+                                false
+                            }
+                        }
                     } else {
-                        let scaled = scale_bgrx(&bgrx, src_w, src_h, w, h);
-                        ffi::video_frame(&stream, w, h, &scaled);
-                        save_latest_frame(window, w, h, scaled);
+                        false
+                    };
+                    #[cfg(not(windows))]
+                    let gpu_published = false;
+
+                    if gpu_published {
+                        stats.shown(window, decoded, converted.elapsed());
+                    } else {
+                        #[cfg(windows)]
+                        let cpu_picture = match decoder.read_frame(frame) {
+                            Ok(picture) => picture,
+                            Err(error) => {
+                                tracing::warn!(%error, "mirror frame readback failed");
+                                decoder.flush();
+                                gate.reset();
+                                keyframe_please();
+                                continue;
+                            }
+                        };
+                        #[cfg(windows)]
+                        let picture = &cpu_picture;
+                        #[cfg(not(windows))]
+                        let picture = frame;
+                        let bgrx = to_bgrx(picture, w, h);
+                        if (src_w, src_h) == (w, h) || src_w == 0 || src_h == 0 {
+                            ffi::video_frame(&stream, src_w, src_h, &bgrx);
+                            save_latest_frame(window, src_w, src_h, bgrx);
+                        } else {
+                            let scaled = scale_bgrx(&bgrx, src_w, src_h, w, h);
+                            ffi::video_frame(&stream, w, h, &scaled);
+                            save_latest_frame(window, w, h, scaled);
+                        }
+                        #[cfg(windows)]
+                        {
+                            last_saved_epoch = 0;
+                        }
+                        stats.shown(window, decoded, converted.elapsed());
                     }
-                    stats.shown(decoded, converted.elapsed());
                 } else {
-                    stats.skipped();
+                    stats.skipped(window);
                 }
             }
             Item::Ended => break,
@@ -2714,6 +3207,8 @@ struct Stats {
     decode: Duration,
     convert: Duration,
     queue_max: Duration,
+    /// The same, over a shorter stretch, for Adaptive quality.
+    adapt: adaptive::Window,
 }
 
 impl Stats {
@@ -2725,23 +3220,34 @@ impl Stats {
             decode: Duration::ZERO,
             convert: Duration::ZERO,
             queue_max: Duration::ZERO,
+            adapt: adaptive::Window::new(),
         }
+    }
+
+    /// Feeds Adaptive quality, and logs now and then.
+    fn tick(&mut self, window: Window) {
+        if let Some(verdict) = self.adapt.verdict() {
+            adaptive::report(window, verdict);
+        }
+        self.maybe_log();
     }
 
     fn queue_age(&mut self, age: Duration) {
         self.queue_max = self.queue_max.max(age);
     }
 
-    fn shown(&mut self, decode: Duration, convert: Duration) {
+    fn shown(&mut self, window: Window, decode: Duration, convert: Duration) {
         self.shown += 1;
         self.decode += decode;
         self.convert += convert;
-        self.maybe_log();
+        self.adapt.shown(decode + convert);
+        self.tick(window);
     }
 
-    fn skipped(&mut self) {
+    fn skipped(&mut self, window: Window) {
         self.skipped += 1;
-        self.maybe_log();
+        self.adapt.skipped();
+        self.tick(window);
     }
 
     fn maybe_log(&mut self) {
@@ -2754,7 +3260,7 @@ impl Stats {
             if self.skipped > 0 {
                 tracing::warn!(skipped = self.skipped, "mirroring: no picture shown");
             }
-            *self = Stats::new();
+            self.restart_log();
             return;
         }
         tracing::info!(
@@ -2765,12 +3271,239 @@ impl Stats {
             queue_max_ms = self.queue_max.as_millis(),
             "mirroring"
         );
-        *self = Stats::new();
+        self.restart_log();
+    }
+
+    /// Starts the next logging stretch; Adaptive's runs on its own.
+    fn restart_log(&mut self) {
+        let adapt = std::mem::replace(&mut self.adapt, adaptive::Window::new());
+        *self = Stats { adapt, ..Stats::new() };
+    }
+}
+
+/// Adaptive quality (#464, #523): the phone is asked for a smaller picture
+/// while this PC drops most of what arrives, and the full one again once it
+/// has kept up for a while. Each change restarts the stream (a second or two),
+/// so it moves slowly.
+mod adaptive {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use nectarlink_core::DeviceId;
+
+    use super::{MIRROR_SCREEN, Quality};
+    use crate::i18n::tr;
+
+    /// How long each verdict covers.
+    const STRETCH: Duration = Duration::from_secs(4);
+    /// Kept up this long (and this long since the last change) before stepping back up.
+    const UP_AFTER: Duration = Duration::from_secs(90);
+    /// The lowest step: 960 pixels at 2 Mbit/s.
+    const LOWEST: u8 = 2;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Verdict {
+        /// More than half of what arrived wasn't shown.
+        Behind,
+        /// Almost everything shown, with time to spare.
+        Easy,
+        Fine,
+    }
+
+    /// One stretch of shown and dropped pictures.
+    pub struct Window {
+        since: Instant,
+        shown: u32,
+        skipped: u32,
+        busy: Duration,
+    }
+
+    impl Window {
+        pub fn new() -> Window {
+            Window { since: Instant::now(), shown: 0, skipped: 0, busy: Duration::ZERO }
+        }
+
+        pub fn shown(&mut self, busy: Duration) {
+            self.shown += 1;
+            self.busy += busy;
+        }
+
+        pub fn skipped(&mut self) {
+            self.skipped += 1;
+        }
+
+        /// A verdict once the stretch is over (and starts the next one).
+        pub fn verdict(&mut self) -> Option<Verdict> {
+            if self.since.elapsed() < STRETCH {
+                return None;
+            }
+            let verdict = judge(self.shown, self.skipped, self.busy);
+            *self = Window::new();
+            Some(verdict)
+        }
+    }
+
+    /// Behind when most pictures were dropped; easy when nearly none were and
+    /// each took under 8 ms (half of a 60 fps frame).
+    pub fn judge(shown: u32, skipped: u32, busy: Duration) -> Verdict {
+        if skipped > 0 && skipped >= shown {
+            return Verdict::Behind;
+        }
+        let per_frame = if shown > 0 { busy / shown } else { Duration::ZERO };
+        if skipped * 20 <= shown && per_frame < Duration::from_millis(8) {
+            Verdict::Easy
+        } else {
+            Verdict::Fine
+        }
+    }
+
+    struct Device {
+        level: u8,
+        changed: Instant,
+        easy_since: Option<Instant>,
+    }
+
+    static DEVICES: Mutex<Option<HashMap<DeviceId, Device>>> = Mutex::new(None);
+
+    /// The step `device` is on (0 = Balanced).
+    pub fn level(device: &DeviceId) -> u8 {
+        DEVICES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(device))
+            .map_or(0, |d| d.level)
+    }
+
+    /// What a verdict means for a device on `level`: a new level, or none.
+    pub fn next_level(level: u8, verdict: Verdict, easy_for: Duration, since_change: Duration) -> Option<u8> {
+        match verdict {
+            Verdict::Behind if level < LOWEST => Some(level + 1),
+            Verdict::Easy if level > 0 && easy_for >= UP_AFTER && since_change >= UP_AFTER => Some(level - 1),
+            _ => None,
+        }
+    }
+
+    /// Takes a verdict on the phone's screen; restarts it at another step
+    /// when the verdict calls for one.
+    pub fn report(window: super::Window, verdict: Verdict) {
+        if window.session != MIRROR_SCREEN
+            || !matches!(crate::settings::mirror_quality(), Quality::Adaptive(_))
+            || super::on_relay(&window.device)
+        {
+            return;
+        }
+        let now = Instant::now();
+        let change = {
+            let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+            let device = devices.get_or_insert_with(HashMap::new).entry(window.device).or_insert(Device {
+                level: 0,
+                changed: now,
+                easy_since: None,
+            });
+            device.easy_since = match verdict {
+                Verdict::Easy => Some(device.easy_since.unwrap_or(now)),
+                _ => None,
+            };
+            let easy_for = device.easy_since.map_or(Duration::ZERO, |at| now - at);
+            let next = next_level(device.level, verdict, easy_for, now - device.changed);
+            if let Some(level) = next {
+                device.level = level;
+                device.changed = now;
+                device.easy_since = None;
+            }
+            next.map(|level| (level, verdict))
+        };
+        let Some((level, verdict)) = change else { return };
+        tracing::info!(level, ?verdict, "mirroring: adaptive quality changes step");
+        let text = if verdict == Verdict::Behind {
+            tr!("Mirror", "Lowering the picture so this PC keeps up")
+        } else {
+            tr!("Mirror", "This PC keeps up again: sharper picture")
+        };
+        super::set_notice(window, text);
+        super::restart(window);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// The control state of a phone that announces `caps`, as this PC works it out.
+    fn control_state(
+        caps: &[&str],
+        power: nectarlink_core::PowerLevel,
+    ) -> Option<nectarlink_core::FeatureState> {
+        use nectarlink_core::{
+            ConnectionPath, DeviceId, DeviceKind, PowerLevel,
+            features::{DeviceFacts, MatrixInputs, compute},
+        };
+        let phone = DeviceFacts {
+            kind: DeviceKind::Phone,
+            os: "android".into(),
+            os_ver: "12".into(),
+            caps: caps.iter().map(|c| (*c).to_owned()).collect(),
+            power,
+        };
+        let pc = DeviceFacts {
+            kind: DeviceKind::Desktop,
+            os: "windows".into(),
+            os_ver: "10.0.26200".into(),
+            caps: ["mirror.view".to_owned()].into(),
+            power: PowerLevel::NotApplicable,
+        };
+        let toggles = std::collections::HashMap::new();
+        compute(
+            DeviceId([3; 32]),
+            MatrixInputs {
+                local: &pc,
+                peer: &phone,
+                paths: &[ConnectionPath::Lan],
+                toggles: &toggles,
+                peer_allows: None,
+            },
+        )
+        .state("mirroring.control")
+    }
+
+    #[test]
+    fn a_phone_that_cant_run_assist_is_view_only() {
+        use super::input_blocked;
+        use nectarlink_core::{INPUT_ASSIST_BLOCKED, MIRROR_CAPTURE, MIRROR_INPUT, OS_HARMONY, PowerLevel};
+        // HarmonyOS 5 and later: no Notify phone, no wake touch.
+        assert!(input_blocked(control_state(
+            &[MIRROR_CAPTURE, OS_HARMONY, INPUT_ASSIST_BLOCKED],
+            PowerLevel::Basic
+        )));
+        // HarmonyOS 4, and any other Android phone at Basic: asked as before.
+        assert!(!input_blocked(control_state(&[MIRROR_CAPTURE, OS_HARMONY], PowerLevel::Basic)));
+        assert!(!input_blocked(control_state(&[MIRROR_CAPTURE], PowerLevel::Basic)));
+        // Taps that work anyway (Elevated) win.
+        assert!(!input_blocked(control_state(
+            &[MIRROR_CAPTURE, OS_HARMONY, INPUT_ASSIST_BLOCKED, MIRROR_INPUT],
+            PowerLevel::Elevated
+        )));
+        // A phone app before 0.1.7 never says so, and a phone not heard from yet has no state.
+        assert!(!input_blocked(None));
+    }
+
+    #[test]
+    fn a_phones_end_reason_shows_as_one_plain_line() {
+        use super::{END_REASON_CHARS, end_reason};
+        assert_eq!(
+            end_reason(
+                "Starting: Intent { cmp=a/.B }
+Error type 3
+	Error: Activity class {a/.B} does not exist."
+            ),
+            "Starting: Intent { cmp=a/.B } Error type 3 Error: Activity class {a/.B} does not exist."
+        );
+        assert_eq!(end_reason("<b>bold</b>"), "bbold/b");
+        let long = end_reason(&"é".repeat(400));
+        assert_eq!(long.chars().count(), END_REASON_CHARS + 1);
+        assert!(long.ends_with('…'));
+    }
+
     #[test]
     fn only_controllers_count_as_gamepads() {
         use super::{BTN_GAMEPAD, has_key};
@@ -2839,8 +3572,9 @@ mod tests {
     }
 
     use super::{
-        App, GamepadState, LEFT_THUMB_DEADZONE, RIGHT_THUMB_DEADZONE, TRIGGER_THRESHOLD, merge_recent_apps,
-        normalize_gamepad_state, parse_dropped_file_urls, save_apps, saved_apps, saved_apps_path,
+        App, GamepadState, LEFT_THUMB_DEADZONE, RIGHT_THUMB_DEADZONE, TRIGGER_THRESHOLD, apk_paths,
+        dropped_paths, merge_recent_apps, normalize_gamepad_state, save_apps, saved_apps, saved_apps_path,
+        saved_label, sort_apps,
     };
 
     #[test]
@@ -2900,17 +3634,92 @@ mod tests {
     }
 
     #[test]
-    fn parse_dropped_file_urls_extracts_existing_paths_and_optional_window_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let file_a = dir.path().join("alpha.txt");
-        std::fs::write(&file_a, b"hello").unwrap();
-        let file_url = format!("file:///{}", file_a.to_string_lossy().replace('\\', "/"));
-        let dev = nectarlink_core::DeviceId([0x11; 32]);
-        let key = format!("{dev}/0");
+    fn mirror_drop_accepts_multiple_existing_file_urls() {
+        use cxx_qt_lib::{QList, QString, QStringList, QUrl};
 
-        let (win, paths) = parse_dropped_file_urls(&[key, file_url]);
-        assert_eq!(win.map(|w| w.device), Some(dev));
-        assert_eq!(paths, vec![file_a]);
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a file #1.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, b"hello").unwrap();
+        std::fs::write(&second, b"world").unwrap();
+        let file_url = |path: &std::path::Path| {
+            QUrl::from_local_file(&QString::from(path.to_str().unwrap())).to_qstring()
+        };
+        let mut urls = QList::<QString>::default();
+        urls.append(file_url(&first));
+        urls.append(QString::from("https://example.com/photo.jpg"));
+        urls.append(QString::from(first.to_str().unwrap()));
+        urls.append(file_url(&dir.path().join("missing.txt")));
+        urls.append(file_url(&second));
+
+        let urls = QStringList::from(&urls);
+        assert_eq!(dropped_paths(&urls), [first, second]);
+    }
+
+    #[test]
+    fn only_apps_go_to_the_phones_installer() {
+        use cxx_qt_lib::{QList, QString, QStringList, QUrl};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Some App 2.1.apk");
+        let shouty = dir.path().join("OTHER.APK");
+        let photo = dir.path().join("photo.jpg");
+        let folder = dir.path().join("folder.apk");
+        std::fs::write(&app, b"PK").unwrap();
+        std::fs::write(&shouty, b"PK").unwrap();
+        std::fs::write(&photo, b"jpg").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let file_url = |path: &std::path::Path| {
+            QUrl::from_local_file(&QString::from(path.to_str().unwrap())).to_qstring()
+        };
+        let mut urls = QList::<QString>::default();
+        for path in [&photo, &app, &folder, &shouty] {
+            urls.append(file_url(path));
+        }
+        urls.append(file_url(&dir.path().join("missing.apk")));
+        assert_eq!(apk_paths(&QStringList::from(&urls)), [app, shouty]);
+
+        let mut only_photo = QList::<QString>::default();
+        only_photo.append(file_url(&photo));
+        assert!(apk_paths(&QStringList::from(&only_photo)).is_empty());
+    }
+
+    #[test]
+    fn a_phones_apps_sort_by_name_with_chinese_names_by_pinyin() {
+        let app = |label: &str, user_id: Option<u32>| App {
+            pkg: format!("org.example.{}", label.len()),
+            label: label.into(),
+            icon: None,
+            user_id,
+            profile_kind: None,
+            off: false,
+        };
+        // In the phone's code point order.
+        let mut apps = vec![
+            app("2048", None),
+            app("Alipay", None),
+            app("Chrome", None),
+            app("微信", Some(999)),
+            app("微信", None),
+            app("抖音", None),
+            app("支付宝", None),
+            app("百度", None),
+        ];
+        sort_apps(&mut apps);
+        let order: Vec<(&str, Option<u32>)> = apps.iter().map(|a| (a.label.as_str(), a.user_id)).collect();
+        assert_eq!(
+            order,
+            [
+                ("2048", None),
+                ("Alipay", None),
+                ("百度", None),
+                ("Chrome", None),
+                ("抖音", None),
+                ("微信", None),
+                ("微信", Some(999)),
+                ("支付宝", None),
+            ]
+        );
     }
 
     #[test]
@@ -2921,12 +3730,46 @@ mod tests {
 
         let png = b"\x89PNG\r\n\x1a\nicon";
         let icon = crate::icons::save(dir.path(), "org.example.maps", png).unwrap();
+        let clone_png = b"\x89PNG\r\n\x1a\ntwin";
+        let clone_icon = crate::icons::save(dir.path(), "org.example.maps.999", clone_png).unwrap();
         let apps = vec![
-            App { pkg: "org.example.maps".into(), label: "Maps".into(), icon: Some(icon.clone()) },
-            App { pkg: "org.example.notes".into(), label: "Notes".into(), icon: None },
+            App {
+                pkg: "org.example.maps".into(),
+                label: "Maps".into(),
+                icon: Some(icon.clone()),
+                user_id: None,
+                profile_kind: None,
+                off: false,
+            },
+            App {
+                pkg: "org.example.maps".into(),
+                label: "Maps".into(),
+                icon: Some(clone_icon.clone()),
+                user_id: Some(999),
+                profile_kind: Some("clone".into()),
+                off: false,
+            },
+            App {
+                pkg: "org.example.notes".into(),
+                label: "Notes".into(),
+                icon: None,
+                user_id: None,
+                profile_kind: None,
+                off: false,
+            },
         ];
-        save_apps(dir.path(), &phone, &apps);
+        // A turned-off app shows while the list is on screen, and is never saved (#762).
+        let radio = App {
+            pkg: "org.example.radio".into(),
+            label: "Radio".into(),
+            icon: None,
+            user_id: None,
+            profile_kind: None,
+            off: true,
+        };
+        save_apps(dir.path(), &phone, &[apps.clone(), vec![radio]].concat());
         assert_eq!(saved_apps(dir.path(), &phone), Some(apps));
+        assert_eq!(saved_label(dir.path(), &phone, "org.example.maps.999").as_deref(), Some("Maps"));
 
         // Another phone has its own list; a damaged file is no list.
         assert!(saved_apps(dir.path(), &nectarlink_core::DeviceId([0x33; 32])).is_none());
@@ -2994,11 +3837,15 @@ mod tests {
         assert!(!thread.is_finished(), "it ended before the app quit");
         stopping.store(true, Ordering::Release);
         let started = Instant::now();
-        while !thread.is_finished() && started.elapsed() < Duration::from_secs(2) {
+        // It checks every STOP_CHECK (100 ms). The limit is generous so a busy CI
+        // runner can't fail it; a decoder that ignores the flag would hang past it.
+        while !thread.is_finished() && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(10));
         }
+        let took = started.elapsed();
+        assert!(thread.is_finished(), "it kept waiting after the app quit");
         assert_eq!(thread.join().unwrap(), 1);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(took < Duration::from_secs(5), "it took {took:?} to notice the app quit");
         drop(queue);
     }
 

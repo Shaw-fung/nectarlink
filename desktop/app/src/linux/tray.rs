@@ -17,10 +17,23 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::{
+    settings::TrayClickAction,
+    tray_clicks::{self, Click},
+};
+
 /// What the user or the system asked for.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    /// A click on the icon asked for this (#914). Never `None`.
+    Click(TrayClickAction),
+    HoverOpen,
+    HoverClose,
+    Wheel(i32),
+    NowPlaying,
+    FlyoutDismiss,
     CommandPalette,
     Shelf,
     TakePhoto,
@@ -37,10 +50,20 @@ pub enum TrayEvent {
     AppearanceChanged,
 }
 
+/// Tray icon rectangle, its monitor bounds, work area, and scale factor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayAnchor {
+    pub anchor: (i32, i32, i32, i32),
+    pub monitor: (i32, i32, i32, i32),
+    pub work: (i32, i32, i32, i32),
+    pub dpr: f64,
+}
+
 /// Menu texts (translated by the caller).
 #[derive(Debug, Clone)]
 pub struct MenuLabels {
     pub open: String,
+    pub now_playing: String,
     pub command_palette: String,
     pub shelf: String,
     pub take_photo: String,
@@ -133,9 +156,11 @@ fn run_command_stdout(program: &str, args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Returns `true` when a system tray host (Qt `QSystemTrayIcon` or D-Bus
-/// `org.kde.StatusNotifierWatcher` / `org.freedesktop.Notifications`)
-/// is available in the current desktop session.
+/// Returns `true` when the desktop shows tray icons: Qt sees a tray for
+/// `QSystemTrayIcon`, or a StatusNotifier watcher is on the session bus (KDE
+/// Plasma, GNOME with the AppIndicator extension, most other desktops).
+/// Stock GNOME has neither; a notification server alone isn't a tray, and
+/// there a closed window has nowhere to keep running (#814).
 pub fn is_tray_available() -> bool {
     if !has_desktop_session() {
         return false;
@@ -146,11 +171,7 @@ pub fn is_tray_available() -> bool {
     if let Ok(conn) = zbus::blocking::Connection::session()
         && let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&conn)
     {
-        for name in [
-            "org.kde.StatusNotifierWatcher",
-            "org.freedesktop.StatusNotifierWatcher",
-            "org.freedesktop.Notifications",
-        ] {
+        for name in ["org.kde.StatusNotifierWatcher", "org.freedesktop.StatusNotifierWatcher"] {
             if let Ok(bus_name) = zbus::names::BusName::try_from(name)
                 && dbus.name_has_owner(bus_name).unwrap_or(false)
             {
@@ -1124,16 +1145,17 @@ fn bind_portal_global_shortcuts(
     use zbus::zvariant::Value;
 
     let (photo, scan, palette, shelf) = specs;
+    // The desktop lists these in its shortcut settings, in the app's language.
     let specs = [
-        ("take-photo", "Take photo with phone", photo.as_str()),
-        ("scan-document", "Scan document with phone", scan.as_str()),
-        ("command-palette", "Open Command Palette", palette.as_str()),
-        ("shelf", "Open File Shelf", shelf.as_str()),
+        ("take-photo", crate::i18n::tr!("Shortcuts", "Take photo with phone"), photo.as_str()),
+        ("scan-document", crate::i18n::tr!("Shortcuts", "Scan document with phone"), scan.as_str()),
+        ("command-palette", crate::i18n::tr!("Shortcuts", "Open Command Palette"), palette.as_str()),
+        ("shelf", crate::i18n::tr!("Shortcuts", "Open File Shelf"), shelf.as_str()),
     ];
 
     let mut shortcuts: Vec<(&str, HashMap<&str, Value<'_>>)> = Vec::new();
     let mut triggers: Vec<String> = Vec::new();
-    for (_, _, spec) in specs {
+    for (_, _, spec) in &specs {
         triggers.push(hotkey_to_portal_trigger(spec).unwrap_or_default());
     }
     for ((id, desc, _), trigger) in specs.iter().zip(triggers.iter()) {
@@ -1141,7 +1163,7 @@ fn bind_portal_global_shortcuts(
             continue;
         }
         let mut meta: HashMap<&str, Value<'_>> = HashMap::new();
-        meta.insert("description", Value::from(*desc));
+        meta.insert("description", Value::from(desc.as_str()));
         meta.insert("preferred_trigger", Value::from(trigger.as_str()));
         shortcuts.push((*id, meta));
     }
@@ -1398,6 +1420,58 @@ impl SharedHandler {
     }
 }
 
+/// The tray icon is one color, which panels that recolor icons (KDE Plasma's)
+/// match to their own (#555). Settings › General › Tray icon.
+static ONE_COLOUR: AtomicBool = AtomicBool::new(false);
+/// Its name in the icon theme, as the panel looks it up.
+const ONE_COLOUR_ICON: &str = "nectarlink-symbolic";
+const ONE_COLOUR_SVG: &str = include_str!("../../../packaging/linux/nectarlink-symbolic.svg");
+
+/// Switches the tray between the color icon and the one-color one.
+pub fn set_one_colour(on: bool) {
+    ONE_COLOUR.store(on, Ordering::Release);
+    if cfg!(test) {
+        return;
+    }
+    if on && let Err(e) = install_one_colour_icon() {
+        tracing::debug!(error = %e, "couldn't add the one-color tray icon to the icon theme");
+    }
+    crate::bridge::native::ffi::linux_tray_set_one_colour(
+        on,
+        ONE_COLOUR_ICON,
+        &tray_icon_cache_path().to_string_lossy(),
+    );
+}
+
+/// Puts the icon in the user's hicolor theme, where the panel finds it by
+/// name, whatever way NectarLink was installed.
+fn install_one_colour_icon() -> Result<()> {
+    let Some(data) = dirs::data_dir().filter(|p| p.is_absolute()) else {
+        return Err(std::io::Error::other("no data folder"));
+    };
+    // Earlier versions put it with the full-colour icons; one copy is enough.
+    let _ = std::fs::remove_file(old_one_colour_icon_path(&data));
+    let path = one_colour_icon_path(&data);
+    if std::fs::read_to_string(&path).is_ok_and(|now| now == ONE_COLOUR_SVG) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, ONE_COLOUR_SVG)
+}
+
+/// Symbolic icons have their own folder in the hicolor theme, where panels
+/// and the GNOME and KDE icon loaders look for `-symbolic` names.
+fn one_colour_icon_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("icons/hicolor/symbolic/apps").join(format!("{ONE_COLOUR_ICON}.svg"))
+}
+
+/// Where versions up to 0.1.6 put it.
+fn old_one_colour_icon_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("icons/hicolor/scalable/apps").join(format!("{ONE_COLOUR_ICON}.svg"))
+}
+
 fn tray_icon_cache_path() -> PathBuf {
     if let Some(dir) = dirs::runtime_dir().or_else(dirs::cache_dir).filter(|p| p.is_absolute()) {
         dir.join("nectarlink").join("tray-icon.png")
@@ -1472,9 +1546,27 @@ fn spawn_portal_appearance_listener(stop: Arc<AtomicBool>, handler: Arc<SharedHa
     });
 }
 
+/// A click on the icon, as Qt reported it. Qt has no middle double-click: the
+/// dispatcher takes two quick middle-clicks as one.
+pub(crate) fn parse_tray_click(line: &str) -> Option<Click> {
+    match line.trim() {
+        "LEFT_CLICK" => Some(Click::Left),
+        "DOUBLE_CLICK" => Some(Click::Double),
+        "MIDDLE_CLICK" => Some(Click::Middle),
+        _ => None,
+    }
+}
+
+/// The desktop's double-click time, as Qt has it. Also for the media tray
+/// icon (#911).
+pub(super) fn double_click_time() -> Duration {
+    Duration::from_millis(u64::from(crate::bridge::native::ffi::linux_tray_double_click_ms()).max(1))
+}
+
 pub(crate) fn parse_tray_helper_action(line: &str) -> Option<TrayEvent> {
     match line.trim() {
         "OPEN" => Some(TrayEvent::Open),
+        "NOW_PLAYING" => Some(TrayEvent::NowPlaying),
         "COMMAND_PALETTE" => Some(TrayEvent::CommandPalette),
         "SHELF" => Some(TrayEvent::Shelf),
         "TAKE_PHOTO" => Some(TrayEvent::TakePhoto),
@@ -1486,6 +1578,38 @@ pub(crate) fn parse_tray_helper_action(line: &str) -> Option<TrayEvent> {
         _ => None,
     }
 }
+
+/// Qt's `QSystemTrayIcon` does not report hover or wheel events on Linux.
+pub fn set_hover_flyout(_on: bool) {}
+
+/// Qt's `QSystemTrayIcon` does not report mouse wheel events on Linux.
+pub fn set_wheel_enabled(_on: bool) {}
+
+pub fn is_fullscreen_app_active() -> bool {
+    false
+}
+
+pub fn tray_anchor() -> Option<TrayAnchor> {
+    if cfg!(test) {
+        return None;
+    }
+    let vals = crate::bridge::native::ffi::linux_tray_anchor();
+    if vals.len() != 12 {
+        return None;
+    }
+    Some(TrayAnchor {
+        anchor: (vals[0], vals[1], vals[2], vals[3]),
+        monitor: (vals[4], vals[5], vals[6], vals[7]),
+        work: (vals[8], vals[9], vals[10], vals[11]),
+        dpr: 1.0,
+    })
+}
+
+pub fn position_flyout_window(_title: &str, _phys_x: i32, _phys_y: i32, _no_activate: bool) {}
+
+pub fn activate_flyout_window(_title: &str) {}
+
+pub fn set_flyout_watching(_watching: bool) {}
 
 pub struct Tray {
     tooltip: Mutex<String>,
@@ -1531,6 +1655,7 @@ impl Tray {
                 &icon_path.to_string_lossy(),
                 tooltip,
                 &labels.open,
+                &labels.now_playing,
                 &labels.command_palette,
                 &labels.shelf,
                 &labels.take_photo,
@@ -1540,24 +1665,49 @@ impl Tray {
                 &labels.pause_notifications,
                 &labels.quit,
             );
+            if ONE_COLOUR.load(Ordering::Acquire) {
+                set_one_colour(true);
+            }
             let stop_clone = Arc::clone(&stop);
             let handler_clone = Arc::clone(&shared_handler);
             if let Ok(handle) = std::thread::Builder::new().name("tray-qt-actions".into()).spawn(move || {
+                let mut clicks = tray_clicks::Dispatcher::default();
                 while !stop_clone.load(Ordering::Acquire) {
-                    let action = crate::bridge::native::ffi::linux_tray_wait_action(200);
+                    // Wake for a click waiting to see if a second one follows.
+                    let timeout = clicks
+                        .wait(double_click_time(), Instant::now())
+                        .map_or(200, |wait| u32::try_from(wait.as_millis()).unwrap_or(200).clamp(1, 200));
+                    let action = crate::bridge::native::ffi::linux_tray_wait_action(timeout);
                     if stop_clone.load(Ordering::Acquire) {
                         break;
                     }
-                    if !action.is_empty()
-                        && let Some(ev) = parse_tray_helper_action(&action)
-                    {
-                        if matches!(
-                            ev,
-                            TrayEvent::CommandPalette | TrayEvent::TakePhoto | TrayEvent::ScanDocument
-                        ) {
+                    let (actions, interval, now) =
+                        (tray_clicks::Actions::current(), double_click_time(), Instant::now());
+                    let outcome = match parse_tray_click(&action) {
+                        Some(click) => clicks.click(click, actions, interval, now),
+                        None => {
+                            if !action.is_empty()
+                                && let Some(ev) = parse_tray_helper_action(&action)
+                            {
+                                if matches!(
+                                    ev,
+                                    TrayEvent::CommandPalette
+                                        | TrayEvent::TakePhoto
+                                        | TrayEvent::ScanDocument
+                                ) {
+                                    record_foreground_window();
+                                }
+                                handler_clone.emit(ev);
+                            }
+                            clicks.timer(actions, interval, now)
+                        }
+                    };
+                    for action in outcome.run {
+                        // As from the menu: the palette acts on the window that was in front.
+                        if action == TrayClickAction::CommandPalette {
                             record_foreground_window();
                         }
-                        handler_clone.emit(ev);
+                        handler_clone.emit(TrayEvent::Click(action));
                     }
                 }
             }) {
@@ -1627,6 +1777,27 @@ impl Drop for Tray {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod one_colour_tests {
+    use super::*;
+
+    #[test]
+    fn the_one_colour_icon_follows_the_panel_colour() {
+        // Plasma recolors what uses its color scheme's text color.
+        assert!(ONE_COLOUR_SVG.contains("ColorScheme-Text"));
+        assert!(ONE_COLOUR_SVG.contains("currentColor"));
+        assert!(!ONE_COLOUR_SVG.contains("#FFFFFF"));
+        assert_eq!(
+            one_colour_icon_path(std::path::Path::new("/home/a/.local/share")),
+            PathBuf::from("/home/a/.local/share/icons/hicolor/symbolic/apps/nectarlink-symbolic.svg")
+        );
+        assert_eq!(
+            old_one_colour_icon_path(std::path::Path::new("/home/a/.local/share")),
+            PathBuf::from("/home/a/.local/share/icons/hicolor/scalable/apps/nectarlink-symbolic.svg")
+        );
     }
 }
 
@@ -1737,6 +1908,7 @@ mod tests {
 
         let labels = MenuLabels {
             open: "Open".into(),
+            now_playing: "Now playing".into(),
             command_palette: "Command Palette".into(),
             shelf: "Shelf".into(),
             take_photo: "Take photo".into(),
@@ -1757,6 +1929,12 @@ mod tests {
     #[test]
     fn parse_tray_helper_action_maps_all_menu_items() {
         assert_eq!(parse_tray_helper_action("OPEN\n"), Some(TrayEvent::Open));
+        assert_eq!(parse_tray_helper_action("LEFT_CLICK"), None);
+        assert_eq!(parse_tray_click("LEFT_CLICK"), Some(Click::Left));
+        assert_eq!(parse_tray_click("DOUBLE_CLICK\n"), Some(Click::Double));
+        assert_eq!(parse_tray_click("MIDDLE_CLICK"), Some(Click::Middle));
+        assert_eq!(parse_tray_click("OPEN"), None);
+        assert_eq!(parse_tray_helper_action("NOW_PLAYING"), Some(TrayEvent::NowPlaying));
         assert_eq!(parse_tray_helper_action("COMMAND_PALETTE"), Some(TrayEvent::CommandPalette));
         assert_eq!(parse_tray_helper_action("SHELF"), Some(TrayEvent::Shelf));
         assert_eq!(parse_tray_helper_action("TAKE_PHOTO"), Some(TrayEvent::TakePhoto));

@@ -3,21 +3,25 @@ import QtQuick
 import app.nectarlink
 
 // A navigation rail destination: an icon in a pill indicator above a label.
+// The selected one shows in the pill and the icon's colour; a stroke icon
+// also grows a touch, a glyph fills instead.
 FocusScope {
     id: item
     property string iconPath
     property string text
     property bool selected: false
+    // Something new here (a count): shown as a badge on the icon, 0 for none.
+    property int badge: 0
     readonly property alias hovered: mouse.containsMouse
     property bool activeHover: mouse.containsMouse
     signal clicked
 
-    implicitWidth: 72
-    implicitHeight: 56
+    implicitWidth: 84
+    implicitHeight: Theme.fluent ? 52 : 54
     activeFocusOnTab: true
 
     Accessible.role: Accessible.PageTab
-    Accessible.name: text
+    Accessible.name: badge > 0 ? qsTr("%1, %n new", "", badge).arg(text) : text
     Accessible.selected: selected
     Accessible.onPressAction: item.clicked()
     Keys.onPressed: (event) => {
@@ -57,7 +61,7 @@ FocusScope {
         id: pill
         anchors.horizontalCenter: parent.horizontalCenter
         y: Theme.fluent ? 6 : 2
-        width: 52; height: Theme.fluent ? 24 : 30
+        width: 52; height: Theme.fluent ? 24 : 32
         radius: Theme.pill(height)
         color: "transparent"
         scale: mouse.pressed ? Theme.pressScale : 1.0
@@ -92,12 +96,20 @@ FocusScope {
         }
 
         Icon {
+            id: navIcon
+            objectName: "navIcon"
             anchors.centerIn: parent
-            path: item.iconPath
+            size: Theme.fluent ? Theme.iconMd : Theme.iconLg
+            name: item.iconPath
+            filled: item.selected
             color: Theme.fluent
                 ? (item.selected ? Theme.primary : Theme.surfaceContent)
                 : (item.selected ? Theme.indicatorContent : (item.activeHover ? Theme.surfaceContent : Theme.surfaceContentVariant))
-            scale: Theme.fluent ? 1.0 : (item.selected ? 1.05 : (item.activeHover ? 1.02 : 1.0))
+            // A stroke drawing grows a little when selected or hovered, as
+            // the rail always did; a glyph fills instead and never grows, so
+            // it's never resampled.
+            scale: Theme.fluent || !navIcon.stroked ? 1.0
+                : (item.selected ? 1.05 : (item.activeHover ? 1.02 : 1.0))
             Behavior on scale {
                 enabled: !Theme.reduceMotion
                 NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
@@ -108,14 +120,26 @@ FocusScope {
             }
         }
     }
+    Badge {
+        // On the icon's top right corner.
+        x: pill.x + pill.width / 2 + (Theme.fluent ? 2 : 6)
+        y: pill.y - (Theme.fluent ? 2 : 1)
+        count: item.badge
+    }
     Txt {
+        objectName: "navLabel"
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: pill.bottom
         anchors.topMargin: 4
+        width: item.width - 8
+        horizontalAlignment: Text.AlignHCenter
+        elide: Text.ElideRight
         text: item.text
         role: "caption"
         weight: Theme.graphite || Theme.fluent ? 400 : (item.selected ? 600 : 500)
-        color: Theme.fluent ? Theme.surfaceContent
+        // Full strength on Glass too: over a see-through rail the softer colour
+        // turned faint, small CJK labels most of all (#733).
+        color: Theme.fluent || Theme.glass ? Theme.surfaceContent
             : (item.selected || item.activeHover ? Theme.surfaceContent : Theme.surfaceContentVariant)
         Behavior on color {
             enabled: !Theme.reduceMotion

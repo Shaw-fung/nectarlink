@@ -25,6 +25,9 @@ object PhoneClipboard {
     /** The largest image sent (docs/protocol/clipboard.md). */
     private const val MAX_IMAGE_BYTES = 32L * 1024 * 1024
 
+    /** ARGB_8888 uses four bytes a pixel; don't decode past the wire limit in memory. */
+    private const val MAX_DECODED_PIXELS = MAX_IMAGE_BYTES / 4
+
     /** Where images from a PC are kept while they're on the clipboard. */
     private const val IMAGE_DIR = "clipboard"
 
@@ -37,6 +40,7 @@ object PhoneClipboard {
 
     private const val PREFS = "clipboard"
     private const val SYNC_PASSWORDS = "sync_passwords"
+    private const val SCREENSHOT_SYNC_SINCE = "screenshot_sync_since"
 
     private fun normalizeClipText(s: String): String = s.replace("\r\n", "\n").replace('\r', '\n')
 
@@ -210,7 +214,16 @@ object PhoneClipboard {
         when (val mime = resolver.getType(uri)) {
             "image/png", "image/jpeg" -> ImageResult.Ready(ImageData(mime, bytes))
             else -> {
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return ImageResult.Unreadable
+                // Decode bounds first: a small HEIC/WebP can be tens of
+                // thousands of pixels across, and decoding it whole can take
+                // the app down with an OutOfMemoryError.
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ImageResult.Unreadable
+                val options = BitmapFactory.Options().apply {
+                    inSampleSize = bitmapSampleSize(bounds.outWidth, bounds.outHeight, MAX_DECODED_PIXELS)
+                }
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return ImageResult.Unreadable
                 val png = java.io.ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 bitmap.recycle()
                 if (png.size() > MAX_IMAGE_BYTES) ImageResult.TooLarge else ImageResult.Ready(ImageData("image/png", png.toByteArray()))
@@ -228,6 +241,15 @@ object PhoneClipboard {
 
     fun setSyncPasswords(context: Context, on: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(SYNC_PASSWORDS, on).apply()
+    }
+
+    fun screenshotSyncSince(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(SCREENSHOT_SYNC_SINCE, Long.MAX_VALUE)
+
+    fun setScreenshotSync(context: Context, on: Boolean) {
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        if (on) editor.putLong(SCREENSHOT_SYNC_SINCE, System.currentTimeMillis()) else editor.remove(SCREENSHOT_SYNC_SINCE)
+        editor.apply()
     }
 
     /** A password from a PC: marked sensitive, so Android hides it and keyboards don't keep it. */
@@ -354,6 +376,17 @@ object PhoneClipboard {
     fun setFileUri(uri: Uri, label: String = "NectarLink file"): Boolean {
         val ctx = appContext ?: return false
         return setFileUri(ctx, uri, label)
+    }
+
+    /** BitmapFactory sample size (a power of two) that brings the decoded image under `maxPixels`. */
+    internal fun bitmapSampleSize(width: Int, height: Int, maxPixels: Long): Int {
+        var sample = 1
+        while (sample < (1 shl 30)) {
+            val pixels = (width.toLong() / sample) * (height.toLong() / sample)
+            if (pixels in 1..maxPixels) return sample
+            sample *= 2
+        }
+        return sample
     }
 
     private fun manager(context: Context) = context.getSystemService(ClipboardManager::class.java)

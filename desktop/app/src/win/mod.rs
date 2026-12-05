@@ -5,25 +5,41 @@
 
 #![allow(unsafe_code)]
 
+pub mod admin_folder;
 pub mod audio;
+pub mod audio_in;
 pub mod audio_out;
 pub mod autostart;
 pub mod ble_beacon;
+pub mod bluetooth_link;
 pub mod browser;
 pub mod bt_hfp;
 pub mod clipboard;
+pub mod displays;
 pub mod doctor;
+pub mod edge_drop;
 pub mod elevated;
+pub mod encoder_memory;
+pub mod encoder_pump;
+#[cfg(test)]
+pub mod fake_encoder_mft;
+pub mod gpu_video;
 pub mod h264;
 pub mod http;
 pub mod icon;
 pub mod image;
 pub mod input;
 pub mod install_dir;
+pub mod island_aware;
 pub mod jumplist;
 pub mod media_sessions;
+pub mod media_tray;
 pub mod mp4;
 pub mod net;
+pub mod pointer_hooks;
+pub mod radios;
+pub mod screen_capture;
+pub mod send_menu;
 pub mod share;
 pub mod share_target;
 pub mod shell;
@@ -33,6 +49,9 @@ pub mod smtc;
 pub mod sound;
 pub mod toast;
 pub mod tray;
+mod tray_hook;
+pub mod unlock;
+pub mod update_off;
 pub mod usb_driver;
 pub mod vcam;
 pub mod wallpaper;
@@ -44,6 +63,7 @@ pub mod wol;
 use windows::{
     Win32::{
         Foundation::ERROR_SUCCESS,
+        Graphics::Gdi::{COLOR_WINDOWTEXT, GetSysColor},
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
             Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
@@ -52,8 +72,12 @@ use windows::{
                 RRF_RT_REG_SZ, RegGetValueW,
             },
         },
-        UI::WindowsAndMessaging::{
-            SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            WindowsAndMessaging::{
+                SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SystemParametersInfoW,
+            },
         },
     },
     core::{BOOL, HSTRING},
@@ -144,6 +168,37 @@ pub fn os_version() -> String {
     format!("{major}.{minor}.{build}")
 }
 
+/// How many bytes wait to be read in a named pipe (the Discord status,
+/// #925), without taking them.
+pub fn pipe_bytes_waiting(pipe: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut core::ffi::c_void,
+            buffer: *mut core::ffi::c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+    }
+    let mut available = 0u32;
+    // SAFETY: the handle is the open pipe's, no buffer is passed and
+    // `available` outlives the call.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(available) }
+}
+
 /// Whether the session is locked: another desktop takes the input then.
 pub fn session_locked() -> bool {
     #[link(name = "user32")]
@@ -199,6 +254,43 @@ pub fn system_dark() -> bool {
         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
         "AppsUseLightTheme",
     ) == Some(0)
+}
+
+/// Whether the taskbar is light (Windows mode set to Light), for a
+/// one-colour tray icon that has to stand out on it.
+pub fn taskbar_light() -> bool {
+    reg_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "SystemUsesLightTheme",
+    ) == Some(1)
+}
+
+/// The text colour of the high contrast theme, as RGB, while one is on: the
+/// tray draws its one-colour glyph in it.
+pub fn high_contrast_ink() -> Option<[u8; 3]> {
+    let mut contrast =
+        HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    // SAFETY: SPI_GETHIGHCONTRAST fills the HIGHCONTRASTW whose size cbSize gives.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some(std::ptr::from_mut(&mut contrast).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if !ok || !contrast.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        return None;
+    }
+    // SAFETY: GetSysColor has no preconditions.
+    Some(colorref_rgb(unsafe { GetSysColor(COLOR_WINDOWTEXT) }))
+}
+
+/// A COLORREF (0x00BBGGRR) as RGB.
+fn colorref_rgb(color: u32) -> [u8; 3] {
+    [(color & 0xFF) as u8, ((color >> 8) & 0xFF) as u8, ((color >> 16) & 0xFF) as u8]
 }
 
 /// Whether the user turned off animations in Windows settings.
@@ -305,6 +397,12 @@ pub fn with_com<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colorref_is_blue_green_red() {
+        assert_eq!(colorref_rgb(0x00FF_8040), [0x40, 0x80, 0xFF]);
+        assert_eq!(colorref_rgb(0x00FF_FFFF), [0xFF, 0xFF, 0xFF]);
+    }
 
     #[test]
     fn the_accent_is_windows_dark1_in_light_mode_and_light2_in_dark() {

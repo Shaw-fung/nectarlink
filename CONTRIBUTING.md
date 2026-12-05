@@ -54,7 +54,13 @@ Before opening a pull request, run the same checks as CI:
 
 A pull request that changes only docs (Markdown, `docs/` apart from
 `docs/design/`, `LICENSES/`) skips CI's builds; the rule is in
-`.github/scripts/docs-only.sh`.
+`.github/scripts/docs-only.sh`. The core's tests read `CHANGELOG.md`, so a
+change to it still runs them. Other pull requests build the parts of the
+project they touch (only the Android app for a change in `android/`, for
+example), and changes to `Cargo.toml`, `Cargo.lock` or the CI workflow build
+everything; the rules are in `.github/scripts/ci_surfaces.py`. main always
+builds everything. To see what a branch's pull request would build, run CI
+by hand on the branch with `pr_scope` ticked.
 
 The desktop app's shared QML components have tests in
 `desktop/app/tests/qml` (`tst_*.qml`, Qt Quick Test), which check.ps1 runs
@@ -86,6 +92,7 @@ These come from the plan and will grow into a full style guide:
 
 Questions, ideas that need talking through, and "how do I…" belong in
 [Discussions](https://github.com/thtbee/nectarlink/discussions), not issues.
+For a quick chat with other contributors, join the [Hive on Discord](https://discord.gg/AA2Dp8PYqf).
 
 ## Reporting bugs
 

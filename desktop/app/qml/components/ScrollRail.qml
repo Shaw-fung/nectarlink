@@ -11,6 +11,9 @@ Item {
     required property Flickable flick
     // Kept off the window's edge, where Windows' resize border takes the mouse.
     property real inset: 6
+    // Where the view is, such as the date of the photos at the top: shown
+    // beside the thumb while it's held or hovered (#442).
+    property string label: ""
 
     readonly property real ratio: flick ? Math.min(1, flick.visibleArea.heightRatio) : 1
     readonly property bool hot: area.containsMouse || area.pressed
@@ -57,6 +60,30 @@ Item {
         }
     }
 
+    Rectangle {
+        id: bubble
+        visible: rail.label.length > 0
+        anchors.right: thumb.left
+        anchors.rightMargin: 10
+        y: Math.max(0, Math.min(rail.height - height, thumb.y + thumb.height / 2 - height / 2))
+        width: bubbleText.implicitWidth + 24
+        height: 32
+        radius: Theme.pill(height)
+        color: Theme.primaryContainer
+        opacity: rail.hot ? 1 : 0
+        Behavior on opacity {
+            enabled: !Theme.reduceMotion
+            NumberAnimation { duration: 140 }
+        }
+        Txt {
+            id: bubbleText
+            anchors.centerIn: parent
+            text: rail.label
+            role: "label"
+            color: Theme.primaryContainerContent
+        }
+    }
+
     MouseArea {
         id: area
         anchors.fill: parent
@@ -69,7 +96,9 @@ Item {
             const track = rail.height - thumb.height
             const at = track > 0 ? Math.max(0, Math.min(1, (py - grip) / track)) : 0
             const f = rail.flick
-            f.contentY = f.originY + at * Math.max(0, f.contentHeight - f.height)
+            const minY = f.originY - f.topMargin
+            const maxY = Math.max(minY, f.originY + f.contentHeight + f.bottomMargin - f.height)
+            f.contentY = minY + at * (maxY - minY)
         }
 
         onPressed: (mouse) => {

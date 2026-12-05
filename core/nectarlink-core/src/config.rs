@@ -20,6 +20,9 @@ pub struct NodeConfig {
     /// Allow connections through relay servers ("Reach my phone away from
     /// home"). Off by default: LAN only.
     pub away_mode: bool,
+    /// Connect only through a USB cable: no Wi-Fi, mobile data or relay
+    /// connections, and no local discovery. Off by default.
+    pub usb_only: bool,
     /// Enable relay interface selection on Linux. An empty name uses system routing.
     #[cfg(target_os = "linux")]
     pub network_interface: Option<String>,
@@ -135,6 +138,7 @@ impl NodeConfig {
             app_version: app_version.into(),
             power: PowerLevel::NotApplicable,
             away_mode: false,
+            usb_only: false,
             #[cfg(target_os = "linux")]
             network_interface: None,
             lan_discovery: true,
@@ -159,6 +163,7 @@ impl fmt::Debug for NodeConfig {
             .field("app_version", &self.app_version)
             .field("power", &self.power)
             .field("away_mode", &self.away_mode)
+            .field("usb_only", &self.usb_only)
             .field("lan_discovery", &self.lan_discovery)
             .field("port", &self.port)
             .field("localsend_port", &self.localsend_port)
@@ -175,6 +180,14 @@ impl fmt::Debug for NodeConfig {
 /// Implemented by each app (Windows, Android). Calls may come from any
 /// thread and must not block for long.
 pub trait Platform: Send + Sync + 'static {
+    /// This device's part of a problem report a paired device is making
+    /// (`diag.ask`, docs/protocol/diag.md): what it says about itself, and
+    /// its checks as `(check, outcome)`. Versions, hardware and settings
+    /// from fixed lists, never names. `None` when it has nothing to add.
+    fn diag_facts(&self) -> Option<(crate::diag::report::DeviceFacts, Vec<(String, String)>)> {
+        None
+    }
+
     /// Start ringing loudly (find my device), even on silent.
     fn start_ringing(&self) {}
     /// Stop ringing.
@@ -223,10 +236,25 @@ pub trait Platform: Send + Sync + 'static {
         Err("this device has no clipboard".into())
     }
 
+    /// Requests a fresh biometric prompt for an already locked, signed-in
+    /// session. `Err` says which check failed, for the phone to show.
+    fn unlock_from_phone(&self, _phone: crate::DeviceId) -> Result<(), crate::unlock::FromPhoneRefusal> {
+        Err(crate::unlock::FromPhoneRefusal::NotReady)
+    }
+
     /// Lock or sleep this PC (a paired phone asked). Runs after the phone
     /// got its answer. `Err` holds a reason for logs.
     fn power(&self, _action: crate::actions::PowerAction) -> Result<(), String> {
         Err("this device doesn't lock or sleep on request".into())
+    }
+
+    /// Whether a computer could be reaching this device through adb right
+    /// now (USB debugging on with a cable in, or wireless debugging on). The
+    /// USB tunnel's loopback port is open to any app on a phone, so pairing
+    /// through it without pairing mode is only taken while this is true.
+    /// True where nothing tells otherwise.
+    fn adb_may_be_connected(&self) -> bool {
+        true
     }
 
     /// Open a web link a paired device sent (http or https; checked).
@@ -276,8 +304,11 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     /// Open a photo or video on this phone for sending it to a PC that asked
-    /// (`photos.get`). `Err` (a reason for logs) when it's gone.
-    fn open_photo(&self, _id: &str) -> Result<crate::OutgoingFile, String> {
+    /// (`photos.get`). `Err` (a reason for logs) when it's gone. `shows`: the
+    /// PC asked only to show it, and shows these still image formats
+    /// (lowercase extensions). A photo in another one is sent as a JPEG of
+    /// it named `….jpg`, where this phone can make one. Empty: as it is.
+    fn open_photo(&self, _id: &str, _shows: &[String]) -> Result<crate::OutgoingFile, String> {
         Err("this device doesn't share photos".into())
     }
 
@@ -307,14 +338,75 @@ pub trait Platform: Send + Sync + 'static {
         Err("this device doesn't share its screen".into())
     }
 
+    /// This PC's screens, the main one first, for a phone to pick the one it
+    /// views (`mirror.displays`). None where it can only share the main one.
+    fn mirror_windows(&self, _previews: bool) -> Vec<crate::MirrorWindow> {
+        Vec::new()
+    }
+
+    fn mirror_displays(&self, _want_previews: bool) -> Vec<crate::MirrorDisplay> {
+        Vec::new()
+    }
+
     /// The PC stopped watching: stop sharing the screen or app window.
     fn mirror_stop_requested(&self, _peer: &nectarlink_protocol::DeviceId, _session: u32) {}
+
+    /// A paired PC asked to uninstall `pkg` (`mirror.apps.uninstall`, D349).
+    /// `Ok` once it's gone; `Err` (a reason for logs) when it can't.
+    fn app_uninstall_requested(
+        &self,
+        _peer: &nectarlink_protocol::DeviceId,
+        _pkg: &str,
+    ) -> Result<(), String> {
+        Err("this device doesn't uninstall apps".into())
+    }
+
+    /// A paired PC asked to do `action` (one of
+    /// `nectarlink_protocol::messages::app_manage::ACTIONS`) to `pkg`, an app
+    /// of the phone's main user (`mirror.apps.manage`, #762). The core has
+    /// checked the PC may mirror and the message; the phone checks its own
+    /// switch and the apps it protects. `Ok` once it's done.
+    fn app_manage_requested(
+        &self,
+        _peer: &nectarlink_protocol::DeviceId,
+        _pkg: &str,
+        _action: &str,
+    ) -> Result<(), crate::AppManageRefusal> {
+        Err(crate::AppManageRefusal::Unsupported)
+    }
+
+    /// A paired phone asked this PC to play its sound (`mirror.listen.ask`, #398).
+    fn phone_sound_asked(&self, _peer: &nectarlink_protocol::DeviceId) {}
 
     /// The PC's mouse or keyboard on this phone's mirrored screen or app
     /// window (checked, and only while it offers `mirror.input`, or
     /// `mirror.virtual_display` for app windows). Must return quickly.
     fn mirror_input(&self, _peer: &nectarlink_protocol::DeviceId, _session: u32, _input: crate::MirrorInput) {
     }
+
+    /// The PC's mouse came over the edge of its screen to this phone
+    /// (`pointer.enter`), at `edge`, `y` of the way down: show a pointer of
+    /// this phone's own there, and say how its screen and moves measure. `Err`
+    /// (a reason for logs) when it can't (it needs Elevated).
+    fn pointer_enter(
+        &self,
+        _peer: &nectarlink_protocol::DeviceId,
+        _edge: crate::PointerEdge,
+        _y: f32,
+    ) -> Result<crate::PointerScreen, String> {
+        Err("this device doesn't take the PC's mouse".into())
+    }
+
+    /// The PC's mouse moved on this phone. Must return quickly.
+    fn pointer_move(&self, _peer: &nectarlink_protocol::DeviceId, _moved: crate::PointerMove) {}
+
+    /// Where the pointer the PC's mouse moves is; `None` when it isn't showing.
+    fn pointer_where(&self, _peer: &nectarlink_protocol::DeviceId) -> Option<crate::PointerAt> {
+        None
+    }
+
+    /// The PC's mouse went back to the PC: put the pointer away.
+    fn pointer_leave(&self, _peer: &nectarlink_protocol::DeviceId) {}
 
     /// The PC's decoder needs a fresh start: encode a keyframe next.
     fn mirror_keyframe_requested(&self, _peer: &nectarlink_protocol::DeviceId, _session: u32) {}
@@ -336,6 +428,13 @@ pub trait Platform: Send + Sync + 'static {
     /// mirroring its screen.
     fn mirror_sound_requested(&self, _peer: &nectarlink_protocol::DeviceId, _on: bool) {}
 
+    /// The other side set how loud the phone's sound plays on the PC
+    /// (`0..=100`, #577): the PC's slider, or the phone's volume keys.
+    fn mirror_volume_changed(&self, _peer: &nectarlink_protocol::DeviceId, _level: u8) {}
+
+    /// The PC wants this phone's mirrored screen in landscape or portrait.
+    fn mirror_rotate_requested(&self, _peer: &nectarlink_protocol::DeviceId, _landscape: bool) {}
+
     /// The PC changed `stay_awake` or `screen_off` while mirroring this phone's
     /// screen (`session == 0`).
     fn mirror_power_requested(
@@ -347,8 +446,10 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     /// The apps a PC may open in windows of their own (launchable ones),
-    /// with small PNG icons (a PC asked).
-    fn phone_apps(&self) -> Result<Vec<crate::PhoneApp>, String> {
+    /// with small PNG icons (a PC asked). With `with_off`, also the launchable
+    /// apps the user turned off, marked `off`, for a PC that may turn them on
+    /// again (#762).
+    fn phone_apps(&self, _with_off: bool) -> Result<Vec<crate::PhoneApp>, String> {
         Err("this device doesn't open apps in windows".into())
     }
 
@@ -387,6 +488,62 @@ pub trait Platform: Send + Sync + 'static {
         } else {
             Err("MMS attachments are not supported on this device".into())
         }
+    }
+
+    /// The SIMs this phone texts from, and the one it uses without asking
+    /// (a PC asked; offered as `sms.sims`).
+    fn sms_sims(&self) -> Result<nectarlink_protocol::messages::CallSims, String> {
+        Ok(Default::default())
+    }
+
+    /// Like [`send_sms_with_attachments`](Self::send_sms_with_attachments),
+    /// on the SIM `sim` (an id from [`sms_sims`](Self::sms_sims)).
+    fn send_sms_on(
+        &self,
+        to: &[String],
+        body: &str,
+        attachments: &[crate::SmsAttachment],
+        _sim: &str,
+    ) -> Result<(), String> {
+        self.send_sms_with_attachments(to, body, attachments)
+    }
+
+    /// One group text (MMS) to everyone in `to`, so their replies go to the
+    /// group (#720; offered as `sms.group`), on the SIM `sim` (an id from
+    /// [`sms_sims`](Self::sms_sims)) or the default. Checked like
+    /// [`send_sms_with_attachments`](Self::send_sms_with_attachments), with
+    /// at least two numbers.
+    fn send_group_sms(
+        &self,
+        _to: &[String],
+        _body: &str,
+        _attachments: &[crate::SmsAttachment],
+        _sim: Option<&str>,
+    ) -> Result<(), String> {
+        Err("group texts aren't supported on this device".into())
+    }
+
+    /// Marks the received texts of the conversation `thread` read in the
+    /// phone's own messages (a PC asked; offered as `sms.mark_read`).
+    fn sms_mark_read(&self, _thread: &str) -> Result<(), String> {
+        Err("this device can't mark texts read".into())
+    }
+
+    /// Marks the latest received text of the conversation `thread` (or the
+    /// received text `message` names) unread in the phone's own messages (a PC
+    /// asked; offered as `sms.mark_unread`).
+    fn sms_mark_unread(&self, _thread: &str, _message: Option<&str>) -> Result<(), String> {
+        Err("this device can't mark texts unread".into())
+    }
+
+    /// Deletes the conversation `thread`, or only the messages `messages`
+    /// (ids from `sms_messages`) of it, from the phone's own messages (a PC
+    /// asked, after its user chose to; offered as `sms.delete`). `before` (ms)
+    /// comes with a whole conversation and only then: only what's dated up to
+    /// the end of that second goes, so a text that arrived after the PC last
+    /// looked stays.
+    fn sms_delete(&self, _thread: &str, _messages: &[String], _before: Option<i64>) -> Result<(), String> {
+        Err("this device can't delete texts".into())
     }
 
     /// A picture in a message: its type and bytes.
@@ -471,6 +628,20 @@ pub trait Platform: Send + Sync + 'static {
         Err("this device doesn't take remote input".into())
     }
 
+    /// Sets a paired phone's game controller on this PC to `pad`, plugging
+    /// it in if needed, or unplugs it (`None`) (`docs/protocol/remote.md`
+    /// §3.1). With `wait` (a reliable request), returns once it's done, and
+    /// [`crate::PAD_DRIVER_MISSING`] when the platform's driver isn't there;
+    /// without, it must not block (it runs for every datagram).
+    fn remote_pad(
+        &self,
+        _peer: &nectarlink_protocol::DeviceId,
+        _pad: Option<crate::PadState>,
+        _wait: bool,
+    ) -> Result<(), String> {
+        Err("this device has no game controller".into())
+    }
+
     /// Change one of this phone's quick settings (`phone.toggle.set`,
     /// `docs/protocol/toggles.md`). `id` and `value` have been validated and
     /// checked against this phone's capabilities. `Err` holds a reason for logs.
@@ -482,6 +653,59 @@ pub trait Platform: Send + Sync + 'static {
     /// `tile` has been validated against the current Deck layout and the
     /// required per-device toggles (`remote_input`, plus `commands` for
     /// `run_command` tiles). `Err` holds a reason for logs.
+    /// Unlock the PC with this phone (ADR 0009), enrolling: after asking its
+    /// owner, and only with a strong biometric, wrap `key` with a key kept in
+    /// the phone's secure hardware for `pc` and `user` and return it wrapped.
+    /// Blocks while the owner answers (up to [`crate::unlock::ENROLL_TTL`]).
+    fn unlock_wrap(
+        &self,
+        _pc: &nectarlink_protocol::DeviceId,
+        _ask: &crate::unlock::Ask,
+        _key: &[u8],
+    ) -> Result<Vec<u8>, crate::unlock::KeyRefusal> {
+        Err(crate::unlock::KeyRefusal::Unsupported)
+    }
+
+    /// Unlock the PC with this phone: after the owner's strong biometric,
+    /// unwrap `wrapped` and return the key. Blocks while the owner answers (up
+    /// to [`crate::unlock::REQUEST_TTL`]).
+    fn unlock_unwrap(
+        &self,
+        _pc: &nectarlink_protocol::DeviceId,
+        _ask: &crate::unlock::Ask,
+        _wrapped: &[u8],
+    ) -> Result<Vec<u8>, crate::unlock::KeyRefusal> {
+        Err(crate::unlock::KeyRefusal::Unsupported)
+    }
+
+    /// Unlock the PC with this phone: delete the keys kept for `pc` (for
+    /// `user`, or all of them).
+    fn unlock_forget(&self, _pc: &nectarlink_protocol::DeviceId, _user: Option<&str>) {}
+
+    /// Enroll a per-account biometric key and return its uncompressed P-256 public point.
+    fn linux_unlock_enroll(
+        &self,
+        _pc: &nectarlink_protocol::DeviceId,
+        _ask: &crate::linux_unlock::Ask,
+        _attempt: &crate::linux_unlock::Attempt,
+    ) -> Result<Vec<u8>, crate::unlock::KeyRefusal> {
+        Err(crate::unlock::KeyRefusal::Unsupported)
+    }
+
+    /// Sign a Linux challenge with the enrolled key after a fresh biometric.
+    fn linux_unlock_sign(
+        &self,
+        _pc: &nectarlink_protocol::DeviceId,
+        _uid: u32,
+        _transcript: &[u8],
+        _attempt: &crate::linux_unlock::Attempt,
+    ) -> Result<Vec<u8>, crate::unlock::KeyRefusal> {
+        Err(crate::unlock::KeyRefusal::Unsupported)
+    }
+
+    /// Delete the corresponding key for this PC, or all of its Linux keys.
+    fn linux_unlock_forget(&self, _pc: &nectarlink_protocol::DeviceId, _uid: Option<u32>) {}
+
     fn deck_press(&self, _from: &nectarlink_protocol::DeviceId, _tile: &str) -> Result<(), String> {
         Err("this device has no deck actions".into())
     }
@@ -496,6 +720,29 @@ pub trait Platform: Send + Sync + 'static {
         _muted: Option<bool>,
     ) -> Result<(), String> {
         Err("this device has no PC audio controls".into())
+    }
+
+    /// The same for the phone's volume buttons (`pc.audio.set` with `keys`,
+    /// #643). A PC can press its own volume keys instead, so its volume
+    /// pop-up shows; by default it's [`Self::set_pc_audio`].
+    fn set_pc_audio_by_keys(
+        &self,
+        from: &nectarlink_protocol::DeviceId,
+        volume: Option<u8>,
+        muted: Option<bool>,
+    ) -> Result<(), String> {
+        self.set_pc_audio(from, volume, muted)
+    }
+
+    /// Turn this PC's Wi-Fi and/or Bluetooth on or off (`pc.radio.set`,
+    /// #636). The per-device permission has been checked.
+    fn set_pc_radio(
+        &self,
+        _from: &nectarlink_protocol::DeviceId,
+        _wifi: Option<bool>,
+        _bluetooth: Option<bool>,
+    ) -> Result<(), String> {
+        Err("this device can't switch its radios".into())
     }
 
     /// Make `id`, one of this PC's `output_devices`, the default audio output
@@ -533,7 +780,9 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     /// Rename or move `from` to `to` in this phone's shared storage (`storage.rename`).
-    fn storage_rename(&self, _from: &str, _to: &str) -> Result<(), crate::StorageError> {
+    /// With `replace`, a file already at `to` is replaced; without it, or with a
+    /// folder there, the rename fails.
+    fn storage_rename(&self, _from: &str, _to: &str, _replace: bool) -> Result<(), crate::StorageError> {
         Err(crate::StorageError::Unsupported)
     }
 
@@ -578,6 +827,49 @@ pub trait Platform: Send + Sync + 'static {
 
     /// The PC stopped listening to this phone's microphone: stop recording.
     fn mic_stop_requested(&self, _peer: &nectarlink_protocol::DeviceId) {}
+
+    /// Phone side (#862): PC `pc` (named `pc_name`) asks for something
+    /// "Mirroring and control only while I'm near" covers, and this phone
+    /// can't tell whether it's near (Bluetooth off, Nearby devices not
+    /// allowed, the PC not sending its signal). Ask the owner "Allow once?"
+    /// on the phone and block until they answer; `what` says what's asked
+    /// (`mirror`, `app_window`, `sound`, `camera`, `microphone`, `storage`,
+    /// `photo_delete`, `phone_toggle`). The default refuses.
+    fn proximity_allow_once(&self, _pc: &nectarlink_protocol::DeviceId, _pc_name: &str, _what: &str) -> bool {
+        false
+    }
+
+    /// Where a call's sound from a phone goes on this PC (`call.audio`):
+    /// `Some` only while this PC asked that phone for it.
+    fn call_audio_sink(
+        &self,
+        _peer: &nectarlink_protocol::DeviceId,
+    ) -> Option<std::sync::Arc<dyn crate::MicSink>> {
+        None
+    }
+
+    /// Where a test's sound comes back to on this PC (`call.audio.test`):
+    /// `Some` only while this PC asked that phone for a test.
+    fn call_audio_test_sink(
+        &self,
+        _peer: &nectarlink_protocol::DeviceId,
+    ) -> Option<std::sync::Arc<dyn crate::MicSink>> {
+        None
+    }
+
+    /// A paired PC asked for call `call_id`'s sound: get ready to carry it,
+    /// then stream with [`Node::call_audio_open`](crate::Node::call_audio_open).
+    /// An error refuses (the phone can't reach the call's sound).
+    fn call_audio_requested(
+        &self,
+        _peer: &nectarlink_protocol::DeviceId,
+        _call_id: &str,
+    ) -> Result<(), String> {
+        Err("this device doesn't carry a call's sound".into())
+    }
+
+    /// The other side stopped the call's sound (`call.audio.stop`).
+    fn call_audio_stop_requested(&self, _peer: &nectarlink_protocol::DeviceId) {}
 
     /// The PC stopped using this phone's webcam: stop streaming.
     fn webcam_stop_requested(&self, _peer: &nectarlink_protocol::DeviceId) {}

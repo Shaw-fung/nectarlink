@@ -126,9 +126,19 @@ parse_args() {
         case "$1" in
             --uninstall) UNINSTALL=1 ;;
             --no-extras) EXTRAS=0 ;;
-            --version) shift; WANT_VERSION="${1:-}"; [ -n "$WANT_VERSION" ] || fail "--version needs a version, such as 0.1.5." ;;
+            --version|--package)
+                case "${2:-}" in
+                    ""|-*) fail "$1 needs a value." ;;
+                esac
+                if [ "$1" = "--version" ]; then
+                    WANT_VERSION="$2"
+                else
+                    PACKAGE="$2"
+                fi
+                shift
+                ;;
+            --version=|--package=) fail "${1%=} needs a value." ;;
             --version=*) WANT_VERSION="${1#--version=}" ;;
-            --package) shift; PACKAGE="${1:-}" ;;
             --package=*) PACKAGE="${1#--package=}" ;;
             -h|--help) usage; exit 0 ;;
             *) fail "unknown option $1" "Run with --help to see the options." ;;
@@ -488,7 +498,8 @@ finish() {
     printf '\n%sNectarLink %s is ready.%s\n' "$BOLD" "$VERSION" "$RESET"
     echo "Open it from your app menu, or run nectarlink-desktop. Then install the"
     echo "Android app and pair: https://github.com/$REPO#get-started"
-    echo "It updates itself from now on. If it was already open, quit and open it again."
+    echo "It checks for updates itself and asks before installing one. If it was"
+    echo "already open, quit and open it again."
 }
 
 uninstall() {
@@ -509,7 +520,8 @@ uninstall() {
     if [ -d /opt/nectarlink ]; then
         admin rm -rf /opt/nectarlink /usr/local/bin/nectarlink-desktop /usr/share/applications/nectarlink.desktop \
             /usr/share/metainfo/org.nectarlink.desktop.metainfo.xml /usr/share/icons/hicolor/scalable/apps/nectarlink.svg \
-            /usr/share/icons/hicolor/512x512/apps/nectarlink.png && removed=1
+            /usr/share/icons/hicolor/*/apps/nectarlink.png \
+            /usr/share/icons/hicolor/symbolic/apps/nectarlink-symbolic.svg && removed=1
     fi
     user_share="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}"
     if [ -d "$user_share/nectarlink-app" ]; then
@@ -517,8 +529,10 @@ uninstall() {
             "$user_share/metainfo/org.nectarlink.desktop.metainfo.xml" && removed=1
     fi
     # The menu entry and icon the app keeps for itself, and starting with the computer.
-    run rm -f "$user_share/applications/nectarlink.desktop" "$user_share/icons/hicolor/256x256/apps/nectarlink.png" \
-        "$user_share/icons/hicolor/512x512/apps/nectarlink.png" "$user_share/icons/hicolor/scalable/apps/nectarlink.svg" \
+    run rm -f "$user_share/applications/nectarlink.desktop" "$user_share/icons/hicolor/"*/apps/nectarlink.png \
+        "$user_share/icons/hicolor/scalable/apps/nectarlink.svg" \
+        "$user_share/icons/hicolor/symbolic/apps/nectarlink-symbolic.svg" \
+        "$user_share/icons/hicolor/scalable/apps/nectarlink-symbolic.svg" \
         "${XDG_CONFIG_HOME:-$TARGET_HOME/.config}/autostart/nectarlink.desktop"
     if [ "$removed" -eq 1 ]; then good "The app is removed"; else say "The app wasn't installed by a package or the tarball."; fi
 

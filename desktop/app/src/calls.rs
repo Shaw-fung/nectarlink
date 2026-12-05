@@ -6,6 +6,7 @@
 //! answered.
 
 use crate::i18n::tr;
+use crate::local_contacts;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -110,6 +111,13 @@ pub fn active(device: DeviceId) -> Option<CallState> {
     in_progress(|c| c.get(&device).cloned())
 }
 
+/// Every ringing or active call, as `(device, call, is_ringing)`.
+pub fn all() -> Vec<(DeviceId, CallState, bool)> {
+    let mut out: Vec<_> = ringing(|r| r.iter().map(|(d, c)| (*d, c.clone(), true)).collect());
+    out.extend(in_progress(|c| c.iter().map(|(d, call)| (*d, call.clone(), false)).collect::<Vec<_>>()));
+    out
+}
+
 /// Returns `(device, call, is_ringing)` for `preferred` if it has a ringing or active call,
 /// or falls back to any paired device with a ringing or active call.
 pub fn active_or_ringing(preferred: Option<DeviceId>) -> Option<(DeviceId, CallState, bool)> {
@@ -125,6 +133,13 @@ pub fn active_or_ringing(preferred: Option<DeviceId>) -> Option<(DeviceId, CallS
             .and_then(|d| c.get(&d).cloned().map(|call| (d, call, false)))
             .or_else(|| c.iter().next().map(|(d, call)| (*d, call.clone(), false)))
     })
+}
+
+/// Whether the PC can answer and end this call: always for a call in an
+/// app (#434), which the phone reports only when it can press the app's
+/// buttons; for a phone call, when the phone lets the PC control its calls.
+pub fn can_control_call(device: DeviceId, call: &CallState) -> bool {
+    call.app.is_some() || can_control(device)
 }
 
 /// Whether the PC can answer and end a phone's calls.
@@ -149,6 +164,10 @@ pub fn on_event(event: &NodeEvent) {
     let page_device = page_state(|s| s.device);
     match event {
         NodeEvent::Call { device, call } => {
+            if call.state != "ended" {
+                // A real call comes first: a sound test going on ends.
+                crate::call_audio_test::stop();
+            }
             changed(*device, call);
             if Some(*device) == page_device && call.state == "ended" {
                 core_host::spawn(async move {
@@ -162,6 +181,8 @@ pub fn on_event(event: &NodeEvent) {
         }
         NodeEvent::ContactsChanged { device } if Some(*device) == page_device => {
             load_contacts();
+            // The call log's names come from the phone's contacts too.
+            load_call_log(None);
         }
         NodeEvent::LinkChanged { device, link: LinkState::Online { .. } } if Some(*device) == page_device => {
             if page_state(|s| !matches!(s.log_status, Status::Ready | Status::Loading)) {
@@ -231,16 +252,36 @@ fn changed(device: DeviceId, call: &CallState) {
         _ => {}
     }
     if call.state == "active" {
+        let mut call = call.clone();
+        let kept = in_progress(|c| c.get(&device).filter(|p| p.id == call.id).map(|p| p.since));
+        call.since = local_since(kept, call.since, now_ms());
+        let call = &call;
         match in_progress(|c| c.insert(device, call.clone())) {
             Some(previous) if previous.id == call.id => {}
             previous => {
                 if let Some(previous) = previous {
                     toast::remove(TOAST_GROUP, &format!("{ACTIVE}{}", key(device, &previous.id)));
                 }
-                if can_control(device) {
+                if can_control_call(device, call) {
                     show_in_progress(device, call);
                 }
             }
+        }
+        // Answered or dialed here: talk here too, where the phone allows it.
+        let answered_here = {
+            let mut answered = ANSWERED_HERE.lock().unwrap_or_else(|e| e.into_inner());
+            answered.take_if(|(d, id)| *d == device && *id == call.id).is_some()
+        };
+        // A new outgoing call soon after this PC dialed (its ID isn't known before).
+        let dialed_here = kept.is_none()
+            && !call.incoming
+            && DIALED_HERE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|(d, at)| *d == device && at.elapsed() < DIALED_HERE_FOR)
+                .is_some();
+        if answered_here || dialed_here {
+            crate::call_audio::start(device);
         }
         core_host::host().hub.changed(Changes::CALLS);
     } else if call.state == "ended" || in_progress(|c| c.get(&device).is_some_and(|c| c.id == call.id)) {
@@ -253,20 +294,64 @@ fn changed(device: DeviceId, call: &CallState) {
             {
                 toast::remove(TOAST_GROUP, &key(device, &previous.id));
             }
-            show_ringing(device, call, false);
+            // Quiet on the phone, quiet here: Home still shows it ringing.
+            if !dnd_keeps_quiet(device, call) {
+                show_ringing(device, call, false);
+            }
             core_host::host().hub.changed(Changes::CALLS);
         }
         "ended" if call.missed => {
             stop_ringing(device);
-            show_missed(device, call);
+            if !dnd_keeps_quiet(device, call) {
+                show_missed(device, call);
+            }
+            crate::badges::missed_call(device);
         }
         // Answered (here or on the phone) or over.
         _ => stop_ringing(device),
     }
 }
 
+/// Whether a call's pop-up stays off this PC because the phone's Do Not
+/// Disturb keeps it quiet there and the user asked this PC to follow it
+/// (#1058). The phone says so for each call, as Android decides it (a starred
+/// contact or a repeat caller may ring through); a phone that doesn't say
+/// (0.1.6) keeps every call quiet while it's on Do Not Disturb.
+fn dnd_keeps_quiet(device: DeviceId, call: &CallState) -> bool {
+    crate::notifications::follows_phone_dnd() && {
+        let phone_dnd = core_host::host().hub.read(|s| s.toggles.get(&device).is_some_and(|t| t.dnd));
+        quiet_for_dnd(true, phone_dnd, call.quiet)
+    }
+}
+
+fn quiet_for_dnd(follow_dnd: bool, phone_dnd: bool, quiet: Option<bool>) -> bool {
+    follow_dnd && quiet.unwrap_or(phone_dnd)
+}
+
+/// How far apart the phone's clock and this PC's may be for a call that has
+/// just been answered to still count as just answered.
+const JUST_ANSWERED_MS: i64 = 30_000;
+
+/// When a call was answered, on this PC's clock. The phone says when by its
+/// own clock, which can be seconds off this PC's, so the call's clock would
+/// stand at 0:00 and then lag (or jump ahead). A call answered just now starts
+/// now; one already going when this PC heard of it keeps the phone's time; the
+/// same call again keeps what was chosen (`kept`).
+fn local_since(kept: Option<Option<i64>>, phone: Option<i64>, now: i64) -> Option<i64> {
+    match (kept, phone) {
+        (Some(kept), _) => kept,
+        (None, Some(since)) if (now - since).abs() < JUST_ANSWERED_MS => Some(now),
+        (None, phone) => phone,
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
 /// The call in progress is over (or out of reach).
 fn finish(device: DeviceId) {
+    crate::call_audio::end(device);
     notified(|n| n.remove(&device));
     if let Some(call) = in_progress(|c| c.remove(&device)) {
         toast::remove(TOAST_GROUP, &format!("{ACTIVE}{}", key(device, &call.id)));
@@ -281,33 +366,68 @@ fn stop_ringing(device: DeviceId) {
     }
 }
 
-/// Who's calling, as well as the phone knows.
+/// A call in an app rather than a phone call, by the ID the phone gives it (#434).
+pub fn is_app_call(id: &str) -> bool {
+    id.starts_with("app:")
+}
+
+/// Who's calling: the name the phone knows, else the one in this computer's contacts.
+pub fn caller_name(call: &CallState) -> Option<String> {
+    call.name.clone().filter(|n| !n.trim().is_empty()).or_else(|| {
+        call.number.as_deref().filter(|n| !n.trim().is_empty()).and_then(local_contacts::find).map(|f| f.name)
+    })
+}
+
+/// Who's calling, as well as the phone and this computer know.
 fn caller(call: &CallState) -> String {
-    call.name
-        .clone()
-        .filter(|n| !n.trim().is_empty())
+    caller_name(call)
         .or_else(|| call.number.clone().filter(|n| !n.trim().is_empty()))
         .unwrap_or_else(|| tr!("Calls", "Unknown caller"))
 }
 
 fn phone_name(device: DeviceId) -> String {
-    core_host::host().hub.read(|s| s.name_of(&device)).unwrap_or_else(|| "your phone".into())
+    core_host::host().hub.read(|s| s.name_of(&device)).unwrap_or_else(|| tr!("App", "your phone"))
+}
+
+/// Whether Nectar Island shows the call where it can be seen, so its
+/// notification is left out: one surface per call. Only on a Mac, where the
+/// Island's card or pill has Answer and Hang up and the notification's
+/// buttons would only repeat them; elsewhere both show, as they always have.
+fn island_shows_call() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::{menu_bar_island, settings};
+        let style =
+            menu_bar_island::Style::from_settings(settings::nectar_island(), settings::menu_bar_status());
+        menu_bar_island::island_shows_call(
+            style,
+            settings::nectar_island_calls(),
+            crate::win::tray::item_in_sight(),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 fn show_ringing(device: DeviceId, call: &CallState, silenced: bool) {
+    if island_shows_call() {
+        return;
+    }
     let mut actions = Vec::new();
-    if can_control(device) {
-        actions.push((CALL_ANSWER.to_owned(), "Answer".to_owned()));
-        actions.push((CALL_DECLINE.to_owned(), "Decline".to_owned()));
-        if !silenced {
-            actions.push((ACTION_SILENCE.to_owned(), "Silence".to_owned()));
+    if can_control_call(device, call) {
+        actions.push((CALL_ANSWER.to_owned(), tr!("Calls", "Answer")));
+        actions.push((CALL_DECLINE.to_owned(), tr!("Calls", "Decline")));
+        // An app plays its own ringtone: there's nothing for the phone to silence.
+        if !silenced && call.app.is_none() {
+            actions.push((ACTION_SILENCE.to_owned(), tr!("Calls", "Silence")));
         }
     }
-    // The number under the name, when there's a name.
-    let body = match (&call.name, &call.number) {
-        (Some(name), Some(number)) if !name.trim().is_empty() => {
-            format!("{number} · on {}", phone_name(device))
-        }
+    // The number under the name, when there's a name; or the app a call is in.
+    let body = match (&call.app, caller_name(call), &call.number) {
+        (Some(app), _, _) => tr!("Calls", "%1 call on %2", app, phone_name(device)),
+        (None, Some(_), Some(number)) => tr!("Calls", "%1 · on %2", number, phone_name(device)),
         _ => tr!("Calls", "Calling %1", phone_name(device)),
     };
     toast::show(Toast {
@@ -316,7 +436,7 @@ fn show_ringing(device: DeviceId, call: &CallState, silenced: bool) {
         title: caller(call),
         body,
         attribution: "NectarLink".into(),
-        icon: call.photo.as_deref().and_then(|photo| save_photo(device, &call.id, photo)),
+        icon: caller_photo(device, call),
         image: None,
         actions,
         reply: None,
@@ -332,27 +452,33 @@ fn show_ringing(device: DeviceId, call: &CallState, silenced: bool) {
 /// (for a phone whose calls the PC controls).
 fn show_in_progress(device: DeviceId, call: &CallState) {
     notified(|n| n.insert(device, call.id.clone()));
+    if island_shows_call() {
+        return;
+    }
     let mut actions = Vec::new();
     if let Some(controls) = &call.controls {
         actions.push(if controls.muted {
-            (ACTION_UNMUTE.to_owned(), "Unmute".to_owned())
+            (ACTION_UNMUTE.to_owned(), tr!("Calls", "Unmute"))
         } else {
-            (ACTION_MUTE.to_owned(), "Mute".to_owned())
+            (ACTION_MUTE.to_owned(), tr!("Calls", "Mute"))
         });
         actions.push(if controls.speaker {
-            (ACTION_EARPIECE.to_owned(), "Earpiece".to_owned())
+            (ACTION_EARPIECE.to_owned(), tr!("Calls", "Earpiece"))
         } else {
-            (ACTION_SPEAKER.to_owned(), "Speaker".to_owned())
+            (ACTION_SPEAKER.to_owned(), tr!("Calls", "Speaker"))
         });
     }
-    actions.push((CALL_END.to_owned(), "End".to_owned()));
+    actions.push((CALL_END.to_owned(), tr!("Calls", "End")));
     toast::show(Toast {
         device: TOAST_GROUP.into(),
         key: format!("{ACTIVE}{}", key(device, &call.id)),
         title: tr!("Calls", "On a call with %1", caller(call)),
-        body: format!("On {}", phone_name(device)),
+        body: match &call.app {
+            Some(app) => tr!("Calls", "%1 call on %2", app, phone_name(device)),
+            None => tr!("Calls", "On %1", phone_name(device)),
+        },
         attribution: "NectarLink".into(),
-        icon: None,
+        icon: caller_photo(device, call),
         image: None,
         actions,
         reply: None,
@@ -363,11 +489,33 @@ fn show_in_progress(device: DeviceId, call: &CallState) {
 }
 
 /// Asks a phone to do something with its call; problems are shown.
+/// The call answered from this PC, until the phone says it's active: its
+/// sound then moves here on its own (`call_audio`).
+static ANSWERED_HERE: Mutex<Option<(DeviceId, String)>> = Mutex::new(None);
+
+/// When this PC last asked a phone to dial: the next outgoing call there
+/// within [`DIALED_HERE_FOR`] has its sound moved here on its own.
+static DIALED_HERE: Mutex<Option<(DeviceId, std::time::Instant)>> = Mutex::new(None);
+
+/// How long a dial from here waits for its call (the phone may open its
+/// dialer for a tap first).
+const DIALED_HERE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn note_answered_here(device: DeviceId, call: &str, command: CallCommand) {
+    // An app call's sound can't move to the PC (#434): it stays on the phone.
+    if command == CallCommand::Answer && !is_app_call(call) {
+        *ANSWERED_HERE.lock().unwrap_or_else(|e| e.into_inner()) = Some((device, call.to_owned()));
+    }
+}
+
 pub fn command(device: DeviceId, call: String, command: CallCommand) {
+    note_answered_here(device, &call, command);
     let Some(node) = core_host::node() else { return };
     core_host::spawn(async move {
         match node.call_command(device, call, command).await {
             Ok(()) => {}
+            // Hanging up a call that just ended did what was asked.
+            Err(Error::NotFound) if command == CallCommand::Decline => {}
             Err(Error::NotFound) => show_message(tr!("Calls", "That call is over.")),
             Err(e) => show_message(describe(&e)),
         }
@@ -379,9 +527,9 @@ fn show_missed(device: DeviceId, call: &CallState) {
         device: TOAST_GROUP.into(),
         key: format!("missed {}", key(device, &call.id)),
         title: tr!("Calls", "Missed call from %1", caller(call)),
-        body: format!("On {}", phone_name(device)),
+        body: tr!("Calls", "On %1", phone_name(device)),
         attribution: "NectarLink".into(),
-        icon: None,
+        icon: caller_photo(device, call),
         image: None,
         actions: Vec::new(),
         reply: None,
@@ -391,11 +539,20 @@ fn show_missed(device: DeviceId, call: &CallState) {
     });
 }
 
-/// The caller's photo as a file, for the notification.
-fn save_photo(device: DeviceId, call: &str, photo: &[u8]) -> Option<PathBuf> {
-    let dir = crate::notifications::images_dir();
-    let path = dir.join(format!("call-{:016x}.jpg", crate::photos::fingerprint(&key(device, call))));
-    match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, photo)) {
+/// The caller's photo for a call's notification. The phone sends it while
+/// the call rings (and with an outgoing call); the answered or missed call
+/// reuses the one kept then. Without the phone's, this computer's contact's.
+pub fn caller_photo(device: DeviceId, call: &CallState) -> Option<PathBuf> {
+    caller_photo_in(&crate::notifications::images_dir(), device, call)
+        .or_else(|| call.number.as_deref().and_then(local_contacts::find).and_then(|f| f.photo))
+}
+
+fn caller_photo_in(dir: &Path, device: DeviceId, call: &CallState) -> Option<PathBuf> {
+    let path = dir.join(format!("call-{:016x}.jpg", crate::photos::fingerprint(&key(device, &call.id))));
+    let Some(photo) = call.photo.as_deref() else {
+        return path.exists().then_some(path);
+    };
+    match std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, photo)) {
         Ok(()) => Some(path),
         Err(e) => {
             tracing::warn!(error = %e, "can't keep a caller's photo");
@@ -425,6 +582,7 @@ pub fn on_toast(key: &str, action: &str) {
         ACTION_EARPIECE => CallCommand::Speaker(false),
         _ => return,
     };
+    note_answered_here(device, call, command);
     if in_call {
         // A button took the notification away: it comes back (quietly) once
         // the phone has done it, with the new state, unless the call ended.
@@ -440,6 +598,8 @@ pub fn on_toast(key: &str, action: &str) {
                         show_in_progress(device, &active);
                     }
                 }
+                // Hanging up a call that just ended did what was asked.
+                Err(Error::NotFound) if command == CallCommand::Decline => {}
                 Err(Error::NotFound) => show_message(tr!("Calls", "That call is over.")),
                 Err(e) => show_message(describe(&e)),
             }
@@ -457,6 +617,8 @@ pub fn on_toast(key: &str, action: &str) {
                 }
             }
             Ok(()) => {}
+            // Hanging up a call that just ended did what was asked.
+            Err(Error::NotFound) if command == CallCommand::Decline => {}
             Err(Error::NotFound) => show_message(tr!("Calls", "That call is over.")),
             Err(e) => show_message(describe(&e)),
         }
@@ -551,14 +713,15 @@ pub struct View {
 
 pub fn view() -> View {
     page_state(|s| {
+        // The phone's contacts and this computer's as one list.
+        let merged = local_contacts::merge(&s.contacts, &s.contact_photos, &local_contacts::entries());
         // Match call log numbers to contacts for photos and fallback names.
         let mut by_digits: HashMap<String, (&str, Option<&PathBuf>)> = HashMap::new();
-        for c in &s.contacts {
-            let photo = s.contact_photos.get(&c.id);
-            for n in &c.numbers {
+        for m in &merged {
+            for n in &m.contact.numbers {
                 let d = digits(&n.number);
                 if !d.is_empty() {
-                    by_digits.entry(d).or_insert((c.name.as_str(), photo));
+                    by_digits.entry(d).or_insert((m.contact.name.as_str(), m.photo.as_ref()));
                 }
             }
         }
@@ -590,9 +753,10 @@ pub fn view() -> View {
             ),
             more_log: s.more_log,
             loading_older: s.loading_older,
-            contacts_status: s.contacts_status,
+            // This computer's contacts are there whether the phone is or not.
+            contacts_status: if merged.is_empty() { s.contacts_status } else { Status::Ready },
             contacts: Value::Array(
-                s.contacts.iter().map(|c| contact_json(c, s.contact_photos.get(&c.id))).collect(),
+                merged.iter().map(|m| contact_json(&m.contact, m.photo.as_ref(), m.source)).collect(),
             ),
             dialing: s.dialing,
             sims: if s.sims.sims.len() > 1 {
@@ -695,7 +859,7 @@ fn log_entry_json(e: &CallLogEntry, name: &str, photo: String) -> Value {
     })
 }
 
-fn contact_json(c: &Contact, photo: Option<&PathBuf>) -> Value {
+fn contact_json(c: &Contact, photo: Option<&PathBuf>, source: &str) -> Value {
     let numbers: Vec<Value> = c
         .numbers
         .iter()
@@ -712,6 +876,8 @@ fn contact_json(c: &Contact, photo: Option<&PathBuf>) -> Value {
         "numbers": numbers,
         "starred": c.starred,
         "photo": photo.map(|p| crate::icons::file_url(p)).unwrap_or_default(),
+        // "phone", "computer" (only in this PC's address book) or "both".
+        "source": source,
     })
 }
 
@@ -744,6 +910,7 @@ pub fn ensure_contacts(device: DeviceId) {
             s.contacts.is_empty() && s.contacts_status != Status::Loading
         }
     });
+    local_contacts::refresh_if_stale();
     if should_load {
         load_contacts();
     }
@@ -925,14 +1092,15 @@ fn save_contact_photos(device: DeviceId, contacts: &[Contact]) -> HashMap<String
 }
 
 /// Why a call couldn't be placed, for the user.
-pub fn dial_problem(error: &Error) -> &'static str {
+pub fn dial_problem(error: &Error) -> String {
     match error {
-        Error::Denied => "Calls are turned off for this phone.",
-        Error::Unsupported => {
+        Error::Denied => tr!("Calls", "Calls are turned off for this phone."),
+        Error::Unsupported => tr!(
+            "Calls",
             "The phone doesn't place calls for this PC. Allow it in the NectarLink app on the phone."
-        }
-        Error::Offline | Error::NotPaired | Error::Timeout => "The phone isn't connected.",
-        _ => "The phone couldn't place that call.",
+        ),
+        Error::Offline | Error::NotPaired | Error::Timeout => tr!("Calls", "The phone isn't connected."),
+        _ => tr!("Calls", "The phone couldn't place that call."),
     }
 }
 
@@ -949,16 +1117,21 @@ pub fn dial(device: DeviceId, number: String) {
         if s.device == Some(device) {
             sim_from(&s.sims, chosen_sim(device).as_deref())
         } else {
-            chosen_sim(device)
+            // A calling app (`app:...`) only for calls from the Calls page,
+            // where it shows: a number from elsewhere may not be on it.
+            chosen_sim(device).filter(|sim| !sim.starts_with("app:"))
         }
     });
     page_changed();
     let Some(node) = core_host::node() else { return };
     core_host::spawn(async move {
+        // Before asking: the phone may report the call before it answers this.
+        *DIALED_HERE.lock().unwrap_or_else(|e| e.into_inner()) = Some((device, std::time::Instant::now()));
         let result = node.call_dial(device, number, sim).await;
         page_state(|s| s.dialing = false);
         page_changed();
         if let Err(e) = result {
+            DIALED_HERE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(d, _)| *d == device);
             show_message(dial_problem(&e));
         }
     });
@@ -1095,6 +1268,18 @@ pub fn open_bluetooth_settings() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_calls_clock_starts_on_this_pcs_time() {
+        let now = 1_000_000;
+        // Just answered, by a phone whose clock runs 4 s ahead: it starts now.
+        assert_eq!(local_since(None, Some(now + 4_000), now), Some(now));
+        // Already going when this PC heard of it: the phone's time.
+        assert_eq!(local_since(None, Some(now - 600_000), now), Some(now - 600_000));
+        // The same call again keeps what was chosen, even when the phone says otherwise.
+        assert_eq!(local_since(Some(Some(now - 5_000)), Some(now + 4_000), now), Some(now - 5_000));
+        assert_eq!(local_since(None, None, now), None);
+    }
+
     fn call(name: Option<&str>, number: Option<&str>) -> CallState {
         CallState {
             id: "1".into(),
@@ -1106,7 +1291,47 @@ mod tests {
             missed: false,
             since: None,
             controls: None,
+            app: None,
+            quiet: None,
         }
+    }
+
+    #[test]
+    fn an_answered_or_missed_call_keeps_the_photo_it_rang_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = DeviceId([7; 32]);
+        let mut ringing = call(Some("Sam"), Some("+1555"));
+        assert_eq!(caller_photo_in(dir.path(), device, &ringing), None, "no photo, none kept");
+
+        ringing.photo = Some(vec![0xff, 0xd8, 0xff]);
+        let kept = caller_photo_in(dir.path(), device, &ringing).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), [0xff, 0xd8, 0xff]);
+
+        // The phone stops sending the photo once the call is answered or over.
+        let answered = CallState { state: "active".into(), photo: None, ..ringing.clone() };
+        assert_eq!(caller_photo_in(dir.path(), device, &answered), Some(kept.clone()));
+        let missed = CallState { state: "ended".into(), missed: true, photo: None, ..ringing.clone() };
+        assert_eq!(caller_photo_in(dir.path(), device, &missed), Some(kept));
+
+        let another = CallState { id: "2".into(), photo: None, ..ringing };
+        assert_eq!(caller_photo_in(dir.path(), device, &another), None, "another call's photo isn't reused");
+    }
+
+    #[test]
+    fn calls_follow_the_phones_do_not_disturb_only_when_asked() {
+        for phone_dnd in [false, true] {
+            for quiet in [None, Some(false), Some(true)] {
+                assert!(!quiet_for_dnd(false, phone_dnd, quiet), "setting off: always pops up");
+            }
+        }
+        // The phone says what its Do Not Disturb does with this call.
+        assert!(quiet_for_dnd(true, true, Some(true)));
+        assert!(!quiet_for_dnd(true, true, Some(false)), "a caller DND lets through still rings");
+        assert!(quiet_for_dnd(true, false, Some(true)), "the phone's word wins over a late toggle");
+        assert!(!quiet_for_dnd(true, false, Some(false)));
+        // A phone that doesn't say (0.1.6): quiet whenever it's on DND.
+        assert!(quiet_for_dnd(true, true, None));
+        assert!(!quiet_for_dnd(true, false, None));
     }
 
     #[test]
