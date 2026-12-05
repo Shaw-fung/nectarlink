@@ -439,6 +439,8 @@
     <string name="remote_air_hold">Удерживайте, чтобы целиться в %1$s</string>
     <string name="remote_air_active">Движение на %1$s · наклоняйте телефон или нажмите, чтобы щёлкнуть</string>
     <string name="remote_air_hint">Удерживайте панель и наклоняйте телефон, чтобы двигать указатель · Нажмите на панель, чтобы щёлкнуть · Проведите двумя пальцами для прокрутки</string>
+    <string name="remote_air_keep_aiming">Не отпускать наведение</string>
+    <string name="remote_air_keep_aiming_hint">Двигайте курсор, не удерживая панель</string>
     <string name="gamepad_open">Геймпад</string>
     <string name="gamepad_title">Геймпад для %1$s</string>
     <string name="gamepad_close">Закрыть</string>
@@ -486,6 +488,8 @@
     <string name="pc_mirror_connecting">Подключение к %1$s…</string>
     <string name="pc_mirror_capture_failed">Не удалось показать экран. Разблокируйте ПК, проверьте разрешения на показ экрана и попробуйте снова.</string>
     <string name="pc_mirror_source_unavailable">Этот источник недоступен. Выберите, чем поделиться, ещё раз.</string>
+    <string name="pc_mirror_secure_screen">Windows запрашивает разрешение на ПК. Ответьте там, и управление вернётся.</string>
+    <string name="pc_mirror_pc_locked">ПК заблокирован. Разблокируйте его там, и управление вернётся.</string>
     <string name="pc_mirror_fullscreen">Полный экран</string>
     <string name="pc_mirror_zoom">Масштаб</string>
     <string name="pc_mirror_exit_fullscreen">Выйти из полноэкранного режима</string>
@@ -1550,9 +1554,11 @@
     <string name="report_peer_offline">%1$s не подключён, поэтому в отчёте только то, что он передал при сопряжении.</string>
     <string name="report_peer_old">%1$s нужно обновить, чтобы добавить его данные.</string>
     <string name="channel_report_replies">Ответы на ваши отчёты</string>
-    <string name="channel_pc_battery">Батарея ПК</string>
+    <string name="channel_pc_battery">Батарея устройства</string>
     <string name="pc_battery_low_title">У %1$s низкий заряд</string>
     <string name="pc_battery_low_text">Осталось %1$d%%. Скоро нужно зарядить.</string>
+    <string name="device_battery_full_title">%1$s полностью заряжен</string>
+    <string name="device_battery_full_text">Можно отключить от зарядки.</string>
     <string name="report_reply_title">На ваш отчёт ответили</string>
     <string name="report_closed_title">Ваш отчёт закрыт</string>
     <string name="crash_card_sent">Спасибо, отчёт о сбое отправлен</string>

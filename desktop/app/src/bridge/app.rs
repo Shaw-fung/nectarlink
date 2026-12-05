@@ -458,6 +458,14 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "unlockNeedsProgramFiles"]
         fn unlock_needs_program_files(self: &AppController) -> bool;
+        /// Why `device` can't unlock this PC, for the line Settings shows in
+        /// place of the Unlock row: "" when it can, "phone" when the phone
+        /// offers no key behind a strong biometric, "linux_setup" when this
+        /// Linux PC's screen-lock part isn't running, or "platform" off
+        /// Windows and Linux.
+        #[qinvokable]
+        #[cxx_name = "unlockUnavailable"]
+        fn unlock_unavailable(self: &AppController, device: &QString) -> QString;
         /// Unlock with phone: sets the signed-in Windows user up with `device`,
         /// checking `password` with Windows first. Answers with `unlockResult`.
         #[qinvokable]
@@ -585,6 +593,10 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "setCallsOpen"]
         fn set_calls_open(self: &AppController, open: bool);
+        /// The Notifications page is on screen (or not): what it shows is looked at (#1104).
+        #[qinvokable]
+        #[cxx_name = "setNotificationsOpen"]
+        fn set_notifications_open(self: &AppController, open: bool);
         /// Glanceable Home summary for `device` as JSON.
         #[qinvokable]
         fn home_summary(self: &AppController, device: &QString) -> QString;
@@ -828,6 +840,31 @@ enum ToastAction {
 }
 
 static LAST_TOAST_ACTION: OnceLock<Mutex<Option<ToastAction>>> = OnceLock::new();
+
+/// Why `peer` can't unlock this PC (#36), or `None` when it can: the phone
+/// keeps no key behind a strong biometric ("phone"), this Linux PC's
+/// screen-lock part isn't running ("linux_setup"), or this isn't Windows or
+/// Linux ("platform").
+#[cfg(windows)]
+fn why_no_unlock(node: &nectarlink_core::Node, peer: DeviceId) -> Option<&'static str> {
+    (!node.peer_offers(peer, nectarlink_core::unlock::KEY)).then_some("phone")
+}
+
+#[cfg(target_os = "linux")]
+fn why_no_unlock(node: &nectarlink_core::Node, peer: DeviceId) -> Option<&'static str> {
+    if !node.peer_offers(peer, nectarlink_core::linux_unlock::KEY) {
+        Some("phone")
+    } else if !crate::win::phone_unlock::available() {
+        Some("linux_setup")
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn why_no_unlock(_node: &nectarlink_core::Node, _peer: DeviceId) -> Option<&'static str> {
+    Some("platform")
+}
 
 fn set_last_toast_action(action: Option<ToastAction>) {
     *LAST_TOAST_ACTION.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner()) = action;
@@ -1216,6 +1253,9 @@ impl cxx_qt::Initialize for qobject::AppController {
             .release();
         self.as_mut().set_can_update(crate::updater::can_update());
         self.as_mut().set_can_install_unattended(crate::updater::can_install_unattended());
+        if let Some(note) = crate::updater::external_update_note() {
+            self.as_mut().set_update_status(QString::from(&note));
+        }
         self.as_mut().set_update_checked_at(crate::updater::last_checked() as f64);
         // Nothing downloading yet (0 would show an empty bar).
         self.as_mut().set_update_progress(-1.0);
@@ -1363,10 +1403,15 @@ pub fn media_tray_settings_changed() {
 
 /// A click, menu pick or hover on the media tray icon (#911). Clicks and
 /// menu picks act on the player the tray acts on now, which the icon shows;
-/// resting the pointer on it opens Now playing beside it (#1067).
+/// resting the pointer on it opens Now playing beside it (#1067). A click set
+/// to something else (#1100) does what it does on the main icon, or opens
+/// the player's app.
 #[cfg(any(windows, target_os = "linux"))]
 fn on_media_tray_event(qt: &CxxQtThread<qobject::AppController>, event: crate::media_tray::Event) {
-    use crate::media_tray::{Event, NowPlaying, click_action, menu_action};
+    use crate::{
+        media_tray::{Event, NowPlaying, click_action, menu_action},
+        settings::TrayClickAction,
+    };
     let item = match event {
         Event::OpenNowPlaying => {
             let _ = qt.queue(|mut object| {
@@ -1400,7 +1445,7 @@ fn on_media_tray_event(qt: &CxxQtThread<qobject::AppController>, event: crate::m
             });
             return;
         }
-        click @ Event::Click(_) => {
+        Event::Click(action) => {
             // Playing or pausing from the icon while Now playing is open on
             // hover keeps it open to show the change: leaving the icon no
             // longer closes it, a click elsewhere does.
@@ -1409,7 +1454,32 @@ fn on_media_tray_event(qt: &CxxQtThread<qobject::AppController>, event: crate::m
                     object.as_mut().set_media_flyout_hover(false);
                 }
             });
-            click
+            match action {
+                TrayClickAction::PlayPause | TrayClickAction::Previous | TrayClickAction::Next => {
+                    Event::Click(action)
+                }
+                TrayClickAction::PlayerApp => {
+                    open_player_app(qt, true);
+                    return;
+                }
+                // Now playing opens beside this icon.
+                TrayClickAction::Flyout => {
+                    let _ = qt.queue(|mut object| {
+                        #[cfg(windows)]
+                        {
+                            if !object.media_flyout_open {
+                                object.as_mut().rust_mut().media_flyout_from_media_tray = true;
+                            }
+                        }
+                        object.as_mut().toggle_media_flyout();
+                    });
+                    return;
+                }
+                other => {
+                    run_tray_click(qt, other);
+                    return;
+                }
+            }
         }
         other => other,
     };
@@ -1724,8 +1794,50 @@ fn run_tray_click(qt: &CxxQtThread<qobject::AppController>, action: crate::setti
             });
         }
         TrayClickAction::PlayPause => crate::media::toggle_play_pause_current(),
+        TrayClickAction::Previous | TrayClickAction::Next => {
+            let Some(player) = crate::media::current_player() else { return };
+            let now = crate::media_tray::NowPlaying::from_view(&player, None);
+            if let Some(media) = crate::media_tray::click_action(Some(&now), action) {
+                crate::media::command(now.device, now.player_id, media, None);
+            }
+        }
+        TrayClickAction::PlayerApp => open_player_app(qt, false),
         TrayClickAction::Menu | TrayClickAction::None => {}
     }
+}
+
+/// Open the player's app, from a tray icon (#1100): a player on this PC
+/// opens or comes to the front; a phone's, or one this PC can't open, shows
+/// Now playing, beside the media icon when the click came from there.
+fn open_player_app(qt: &CxxQtThread<qobject::AppController>, from_media_tray: bool) {
+    use crate::media_tray::{NowPlaying, PlayerApp, player_app};
+    let now = crate::media::current_player().map(|player| NowPlaying::from_view(&player, None));
+    match player_app(now.as_ref(), crate::media::can_open_app()) {
+        PlayerApp::Pc { player_id, title } => {
+            let qt = qt.clone();
+            let _ = std::thread::Builder::new().name("open-player-app".into()).spawn(move || {
+                if !crate::win::media_sessions::open_app(&player_id, &title) {
+                    show_now_playing(&qt, from_media_tray);
+                }
+            });
+        }
+        PlayerApp::NowPlaying => show_now_playing(qt, from_media_tray),
+    }
+}
+
+/// Opens Now playing, beside the media icon when `from_media_tray` (Windows).
+fn show_now_playing(qt: &CxxQtThread<qobject::AppController>, from_media_tray: bool) {
+    let _ = qt.queue(move |mut object| {
+        #[cfg(windows)]
+        {
+            if from_media_tray && !object.media_flyout_open {
+                object.as_mut().rust_mut().media_flyout_from_media_tray = true;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = from_media_tray;
+        object.as_mut().open_media_flyout(false);
+    });
 }
 
 /// Opens the main window with the Command palette, from the tray's menu or a click on it.
@@ -2616,6 +2728,13 @@ impl qobject::AppController {
         needs
     }
 
+    pub fn unlock_unavailable(&self, device: &QString) -> QString {
+        let (Some(id), Some(node)) = (super::parse_device(device), core_host::node()) else {
+            return QString::default();
+        };
+        QString::from(why_no_unlock(&node, id).unwrap_or_default())
+    }
+
     pub fn set_up_unlock(self: Pin<&mut Self>, device: &QString, password: &QString) {
         #[cfg(windows)]
         if let Some(id) = super::parse_device(device) {
@@ -2691,11 +2810,7 @@ impl qobject::AppController {
     pub fn device_toggles(&self, device: &QString) -> QList<QVariant> {
         let mut list = QList::default();
         let (Some(id), Some(node)) = (super::parse_device(device), core_host::node()) else { return list };
-        #[cfg(target_os = "linux")]
-        let unlock_supported =
-            crate::win::phone_unlock::available() && node.peer_offers(id, nectarlink_core::linux_unlock::KEY);
-        #[cfg(not(target_os = "linux"))]
-        let unlock_supported = cfg!(windows) && node.peer_offers(id, nectarlink_core::unlock::KEY);
+        let unlock_supported = why_no_unlock(&node, id).is_none();
         for (name, on) in node.device_toggles(id).unwrap_or_default() {
             // Clipboard receive is controlled from the phone (#453).
             if name == "clipboard_receive" || (name == nectarlink_core::unlock::TOGGLE && !unlock_supported) {
@@ -2928,6 +3043,10 @@ impl qobject::AppController {
 
     pub fn set_calls_open(&self, open: bool) {
         crate::badges::set_calls_open(open);
+    }
+
+    pub fn set_notifications_open(&self, open: bool) {
+        crate::badges::set_notifications_open(open);
     }
 
     pub fn watch_home_summary(&self, device: &QString) {

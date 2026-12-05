@@ -58,6 +58,7 @@ mod transfer;
 pub mod unlock;
 pub mod usb;
 mod usb_net;
+pub mod wallpaper;
 pub mod webcam;
 pub mod whats_new;
 
@@ -148,7 +149,10 @@ pub use nectarlink_protocol::{
             LISTEN_ASK as MIRROR_LISTEN_ASK, MAX_APP_USER as MIRROR_MAX_APP_USER,
             MAX_POINTER as MIRROR_MAX_POINTER, MAX_TEXT_BYTES as MIRROR_MAX_TEXT_BYTES,
             NOTICE_INPUT_BLOCKED as MIRROR_NOTICE_INPUT_BLOCKED,
-            NOTICE_PC_CAPTURE_FAILED as MIRROR_NOTICE_PC_CAPTURE_FAILED, PCM as MIRROR_PCM,
+            NOTICE_PC_CAPTURE_FAILED as MIRROR_NOTICE_PC_CAPTURE_FAILED,
+            NOTICE_PC_DESKTOP_BACK as MIRROR_NOTICE_PC_DESKTOP_BACK,
+            NOTICE_PC_LOCKED as MIRROR_NOTICE_PC_LOCKED,
+            NOTICE_PC_SECURE_SCREEN as MIRROR_NOTICE_PC_SECURE_SCREEN, PCM as MIRROR_PCM,
             POINTER as MIRROR_POINTER, SCREEN as MIRROR_SCREEN, SOUND as MIRROR_SOUND,
             TOUCH_MULTI as MIRROR_TOUCH_MULTI, VIEW as MIRROR_VIEW,
             VIRTUAL_DISPLAY as MIRROR_VIRTUAL_DISPLAY, VOLUME as MIRROR_VOLUME, WINDOWS as MIRROR_WINDOWS,
@@ -222,6 +226,7 @@ pub use transfer::{
     mark_from_elsewhere, outgoing_paths, safe_file_name, save_received, storable_name,
 };
 pub use usb::{DEFAULT_ADB_ADDR, DEFAULT_USB_PORT, USB_PORT_COUNT};
+pub use wallpaper::Wallpaper;
 pub use webcam::{TOGGLE as WEBCAM_TOGGLE, WebcamSink};
 
 pub(crate) fn device_id(key: &iroh::PublicKey) -> DeviceId {

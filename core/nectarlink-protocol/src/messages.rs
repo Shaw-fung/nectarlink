@@ -5,6 +5,57 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DeviceId, ErrorCode};
 
+/// Width and height from a JPEG's first start-of-frame header, without decoding
+/// its pixels. Compressed size alone does not bound what a decoder allocates.
+fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut at = 2usize;
+    while at + 2 <= jpeg.len() {
+        if jpeg[at] != 0xFF {
+            return None;
+        }
+        while at < jpeg.len() && jpeg[at] == 0xFF {
+            at += 1;
+        }
+        if at >= jpeg.len() {
+            return None;
+        }
+        let marker = jpeg[at];
+        at += 1;
+        // Standalone markers carry no length.
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 || at + 2 > jpeg.len() {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([jpeg[at], jpeg[at + 1]]));
+        let end = at.checked_add(len)?;
+        if len < 2 || end > jpeg.len() {
+            return None;
+        }
+        // Start-of-frame markers, apart from DHT (C4), JPG (C8) and DAC (CC).
+        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let components = usize::from(*jpeg.get(at + 7)?);
+            if len != 8 + 3 * components || components == 0 {
+                return None;
+            }
+            let height = u32::from(u16::from_be_bytes([jpeg[at + 3], jpeg[at + 4]]));
+            let width = u32::from(u16::from_be_bytes([jpeg[at + 5], jpeg[at + 6]]));
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        at = end;
+    }
+    None
+}
+
+fn valid_jpeg_within(jpeg: &[u8], max_bytes: usize, max_side: u32) -> bool {
+    jpeg.len() <= max_bytes
+        && jpeg_dimensions(jpeg).is_some_and(|(width, height)| width <= max_side && height <= max_side)
+}
+
 /// Message type names (the envelope's `t` field).
 pub mod types {
     pub const HELLO: &str = "hello";
@@ -175,6 +226,12 @@ pub mod types {
     pub const FILES_CANCEL: &str = "files.cancel";
     pub const WAKE_RELAY: &str = "wake.relay";
     pub const AUDIO_PCM: &str = "audio.pcm";
+    /// Asks a phone to send its home-screen wallpaper now and again whenever
+    /// it changes, or to stop (`docs/protocol/wallpaper.md`). Sent only to a
+    /// phone offering [`super::wallpaper::SEND`].
+    pub const WALLPAPER_WATCH: &str = "wallpaper.watch";
+    /// A phone's home-screen wallpaper, or why it doesn't send it.
+    pub const WALLPAPER_IMAGE: &str = "wallpaper.image";
 }
 
 /// What kind of device this is.
@@ -644,6 +701,8 @@ pub mod notify_limits {
     pub const ACTIONS: usize = 5;
     pub const ICON_BYTES: usize = 64 * 1024;
     pub const IMAGE_BYTES: usize = 160 * 1024;
+    /// A notification picture's longest side, in pixels.
+    pub const IMAGE_SIDE: u32 = 512;
     pub const SNAPSHOT_ITEMS: usize = 100;
     pub const LIVE_VERSION: u32 = 1;
     pub const CHIP_CHARS: usize = 32;
@@ -1014,7 +1073,7 @@ impl Notification {
         if self.icon.as_ref().is_some_and(|i| i.is_empty() || i.len() > ICON_BYTES) {
             self.icon = None;
         }
-        if self.image.as_ref().is_some_and(|i| i.is_empty() || i.len() > IMAGE_BYTES) {
+        if self.image.as_ref().is_some_and(|i| !valid_jpeg_within(i, IMAGE_BYTES, IMAGE_SIDE)) {
             self.image = None;
         }
         Some(self)
@@ -1617,6 +1676,16 @@ pub mod mirror {
     pub const NOTICE_INPUT_BLOCKED: &str = "input_blocked";
     /// `mirror.notice`: the PC could not start or continue sharing its screen.
     pub const NOTICE_PC_CAPTURE_FAILED: &str = "pc_capture_failed";
+    /// `mirror.notice`: Windows shows its secure desktop on the PC (a UAC
+    /// prompt or Ctrl+Alt+Del), which no app running as the user can share or
+    /// control. The picture holds and input waits until it's answered on the
+    /// PC; `pc_desktop_back` follows (#1110).
+    pub const NOTICE_PC_SECURE_SCREEN: &str = "pc_secure_screen";
+    /// `mirror.notice`: as `pc_secure_screen`, for the PC's lock screen.
+    pub const NOTICE_PC_LOCKED: &str = "pc_locked";
+    /// `mirror.notice`: the PC's own desktop is back after `pc_secure_screen`
+    /// or `pc_locked`: the picture and input carry on.
+    pub const NOTICE_PC_DESKTOP_BACK: &str = "pc_desktop_back";
     /// Offered by PCs that list their screens (`mirror.displays`) and share
     /// the one a phone picks (`MirrorStart::display`).
     pub const DISPLAYS: &str = "mirror.displays";
@@ -2938,7 +3007,7 @@ impl SmsSend {
     pub fn is_valid(&self) -> bool {
         self.sim.as_deref().is_none_or(is_valid_sim_id)
             && (1..=sms::MAX_RECIPIENTS).contains(&self.to.len())
-            && self.to.iter().all(|a| (1..=64).contains(&a.trim().len()))
+            && self.to.iter().all(|a| (1..=64).contains(&a.trim().len()) && !a.chars().any(char::is_control))
             && (!self.body.trim().is_empty() || !self.attachments.is_empty())
             && self.body.len() <= sms::MAX_SEND_BYTES
             && self.attachments.len() <= sms::MAX_ATTACHMENTS
@@ -3450,6 +3519,16 @@ pub mod photos {
     pub const MAX_ID_BYTES: usize = 64;
     /// A preview or thumbnail: a JPEG of at most this many bytes.
     pub const MAX_THUMB_BYTES: usize = 96 * 1024;
+    /// A new-photo preview is at most 512 pixels a side. Batch thumbnails are
+    /// documented as about 256; 512 is the hard compatibility ceiling receivers
+    /// use before decoding either kind.
+    pub const MAX_THUMB_SIDE: u32 = 512;
+
+    /// Whether `jpeg` is a photo preview/thumbnail within the protocol's byte
+    /// and pixel bounds.
+    pub fn is_valid_thumb(jpeg: &[u8]) -> bool {
+        super::valid_jpeg_within(jpeg, MAX_THUMB_BYTES, MAX_THUMB_SIDE)
+    }
     /// Most items in one `photos.list` answer.
     pub const MAX_PAGE: u32 = 200;
     /// Most thumbnails requested in one `photos.thumbs` batch.
@@ -3494,7 +3573,10 @@ impl PhotoNew {
     pub fn is_valid(&self) -> bool {
         is_valid_photo_id(&self.id)
             && is_valid_file_name(&self.name)
-            && self.thumb.len() <= photos::MAX_THUMB_BYTES
+            // Empty is deliberate on phones that can't make a preview; a
+            // preview that is present must still be the bounded JPEG the
+            // protocol describes.
+            && (self.thumb.is_empty() || valid_jpeg_within(&self.thumb, photos::MAX_THUMB_BYTES, photos::MAX_THUMB_SIDE))
     }
 }
 
@@ -6267,6 +6349,95 @@ impl PcBeaconState {
     }
 }
 
+// ---- A phone's wallpaper on a PC's Home (docs/protocol/wallpaper.md) ----
+
+pub mod wallpaper {
+    /// Offered by a phone that answers `wallpaper.watch` (0.1.7 and later),
+    /// whether or not it can read its wallpaper right now: `wallpaper.image`
+    /// says why when it can't.
+    pub const SEND: &str = "wallpaper.send";
+    /// Most bytes in one picture: a PC drops a bigger one.
+    pub const MAX_BYTES: usize = 80 * 1024;
+    /// Longest side of a picture a phone sends, in pixels: it fits in 360 by
+    /// 780 at the phone screen's shape, about twice what a PC's Home draws.
+    pub const MAX_SIDE: u32 = 780;
+
+    // Why a phone sends no picture (`Wallpaper::why`).
+    /// A live wallpaper: the PC keeps its own look.
+    pub const LIVE: &str = "live";
+    /// The phone needs a permission its user can give: All files access on
+    /// Android 13 and later, the photos permission before.
+    pub const ACCESS: &str = "access";
+    /// This build of the phone's app can't read it (the Google Play build on
+    /// Android 13 and later, which doesn't ask for All files access).
+    pub const STORE: &str = "store";
+    /// The phone's user turned Photos off for this PC.
+    pub const OFF: &str = "off";
+    /// It couldn't be read for another reason.
+    pub const NONE: &str = "none";
+    /// Every reason, for checking what arrives.
+    pub const WHYS: [&str; 5] = [LIVE, ACCESS, STORE, OFF, NONE];
+
+    /// Whether `jpeg` is a picture a PC may keep: a JPEG (its start-of-image
+    /// marker) of [`MAX_BYTES`] at most. Whoever shows it still decodes it
+    /// with care.
+    pub fn is_valid_jpeg(jpeg: &[u8]) -> bool {
+        (4..=MAX_BYTES).contains(&jpeg.len()) && jpeg.starts_with(&[0xFF, 0xD8, 0xFF])
+    }
+}
+
+/// Body of `wallpaper.watch` (PC to phone): `on` asks for the wallpaper now
+/// and after every change, for as long as the session lasts; off stops it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperWatch {
+    #[serde(default)]
+    pub on: bool,
+}
+
+/// Body of `wallpaper.image` (phone to PC): the home-screen wallpaper as a
+/// small JPEG, or no picture and why (`wallpaper::LIVE` and the rest).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wallpaper {
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub jpeg: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
+/// Never prints the picture.
+impl std::fmt::Debug for Wallpaper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallpaper")
+            .field("bytes", &self.jpeg.as_ref().map(Vec::len))
+            .field("why", &self.why)
+            .finish()
+    }
+}
+
+impl Wallpaper {
+    /// A picture to send.
+    pub fn picture(jpeg: Vec<u8>) -> Self {
+        Wallpaper { jpeg: Some(jpeg), why: String::new() }
+    }
+
+    /// No picture, because of `why` (one of [`wallpaper::WHYS`]).
+    pub fn without(why: &str) -> Self {
+        Wallpaper { jpeg: None, why: why.to_owned() }
+    }
+
+    /// What a PC keeps of it: a picture that is a JPEG within the limit, or
+    /// no picture and a known reason (`none` for one this version doesn't
+    /// know, or a picture it can't take).
+    pub fn sanitized(self) -> Self {
+        match self.jpeg {
+            Some(jpeg) if wallpaper::is_valid_jpeg(&jpeg) => Wallpaper::picture(jpeg),
+            Some(_) => Wallpaper::without(wallpaper::NONE),
+            None if wallpaper::WHYS.contains(&self.why.as_str()) => Wallpaper::without(&self.why),
+            None => Wallpaper::without(wallpaper::NONE),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -7084,6 +7255,37 @@ name"
         assert_eq!(n.actions.len(), notify_limits::ACTIONS);
         assert_eq!(n.icon, None);
         assert_eq!(n.image, None);
+
+        let jpeg = |width: u16, height: u16| {
+            vec![
+                0xff,
+                0xd8,
+                0xff,
+                0xc0,
+                0x00,
+                0x0b,
+                8,
+                (height >> 8) as u8,
+                height as u8,
+                (width >> 8) as u8,
+                width as u8,
+                1,
+                1,
+                0x11,
+                0,
+                0xff,
+                0xd9,
+            ]
+        };
+        let mut n = notification();
+        n.image = Some(jpeg(512, 512));
+        assert!(n.sanitized().unwrap().image.is_some());
+        n = notification();
+        n.image = Some(jpeg(513, 512));
+        assert_eq!(n.sanitized().unwrap().image, None);
+        n = notification();
+        n.image = Some(vec![0xff, 0xd8]);
+        assert_eq!(n.sanitized().unwrap().image, None);
     }
 
     #[test]
@@ -7418,6 +7620,9 @@ name"
         assert!(!SmsSend { body: "  ".into(), ..send.clone() }.is_valid());
         assert!(!SmsSend { body: "x".repeat(sms::MAX_SEND_BYTES + 1), ..send.clone() }.is_valid());
         assert!(!SmsSend { to: vec!["1".into(); sms::MAX_RECIPIENTS + 1], ..send.clone() }.is_valid());
+        // Control characters would corrupt the NUL-terminated MMS recipient headers.
+        assert!(!SmsSend { to: vec!["+1\u{0}555".into()], ..send.clone() }.is_valid());
+        assert!(!SmsSend { to: vec!["+1\n555".into()], ..send.clone() }.is_valid());
         let with_image = SmsSend {
             body: String::new(),
             attachments: vec![SmsAttachment { mime: "image/png".into(), data: vec![1, 2, 3] }],
@@ -7579,15 +7784,41 @@ name"
 
     #[test]
     fn photos_are_validated() {
+        let jpeg = |width: u16, height: u16| {
+            vec![
+                0xff,
+                0xd8,
+                0xff,
+                0xc0,
+                0x00,
+                0x0b,
+                8,
+                (height >> 8) as u8,
+                height as u8,
+                (width >> 8) as u8,
+                width as u8,
+                1,
+                1,
+                0x11,
+                0,
+                0xff,
+                0xd9,
+            ]
+        };
         let photo = PhotoNew {
             id: "content:42".into(),
             name: "Screenshot_20261006.png".into(),
             size: 1000,
             taken: 1_790_000_000,
             screenshot: true,
-            thumb: vec![0xff, 0xd8],
+            thumb: jpeg(320, 240),
         };
         assert!(photo.is_valid());
+        assert!(PhotoNew { thumb: jpeg(512, 512), ..photo.clone() }.is_valid());
+        assert!(PhotoNew { thumb: Vec::new(), ..photo.clone() }.is_valid(), "empty previews are intentional");
+        assert!(!PhotoNew { thumb: jpeg(513, 320), ..photo.clone() }.is_valid());
+        assert!(!PhotoNew { thumb: jpeg(320, 513), ..photo.clone() }.is_valid());
+        assert!(!PhotoNew { thumb: vec![0xff, 0xd8], ..photo.clone() }.is_valid());
         assert!(!format!("{photo:?}").contains("Screenshot_"));
         assert!(!PhotoNew { id: String::new(), ..photo.clone() }.is_valid());
         assert!(!PhotoNew { id: "a b".into(), ..photo.clone() }.is_valid());
@@ -9066,6 +9297,16 @@ name"
         let env = crate::Envelope::new(types::MIRROR_NOTICE, &notice).unwrap();
         let decoded: MirrorNotice = crate::Envelope::from_cbor(&env.to_cbor()).unwrap().body().unwrap();
         assert_eq!(decoded, notice);
+        // The PC's secure desktop (#1110) goes in the same short codes.
+        for code in
+            [mirror::NOTICE_PC_SECURE_SCREEN, mirror::NOTICE_PC_LOCKED, mirror::NOTICE_PC_DESKTOP_BACK]
+        {
+            let notice = MirrorNotice { session: mirror::SCREEN, code: code.into() };
+            assert!(notice.is_valid(), "{code}");
+            let env = crate::Envelope::new(types::MIRROR_NOTICE, &notice).unwrap();
+            let decoded: MirrorNotice = crate::Envelope::from_cbor(&env.to_cbor()).unwrap().body().unwrap();
+            assert_eq!(decoded, notice);
+        }
         for code in ["", "Input_Blocked", "input blocked", &"a".repeat(33), "über"] {
             assert!(!MirrorNotice { session: 0, code: code.into() }.is_valid(), "{code}");
         }
@@ -9207,5 +9448,84 @@ name"
         let header = StreamHeader { svc: diag::SERVICE.into(), op: diag::OP_SINK.into(), v: diag::VERSION };
         assert_ne!(header.op, diag::OP_SOURCE);
         assert!(diag::LINK_TEST.starts_with("diag."));
+    }
+
+    #[test]
+    fn a_wallpaper_round_trips_and_only_a_small_jpeg_is_kept() {
+        let jpeg = |len: usize| {
+            let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+            bytes.resize(len, 7);
+            bytes
+        };
+        assert!(wallpaper::is_valid_jpeg(&jpeg(40_000)));
+        assert!(wallpaper::is_valid_jpeg(&jpeg(wallpaper::MAX_BYTES)));
+        assert!(!wallpaper::is_valid_jpeg(&jpeg(wallpaper::MAX_BYTES + 1)), "too big");
+        assert!(!wallpaper::is_valid_jpeg(&[0xFF, 0xD8, 0xFF]), "too short");
+        assert!(!wallpaper::is_valid_jpeg(b"\x89PNG\r\n\x1a\n not a jpeg"), "not a JPEG");
+
+        let picture = Wallpaper::picture(jpeg(20_000));
+        let back: Wallpaper = Envelope::new(types::WALLPAPER_IMAGE, &picture)
+            .unwrap()
+            .expect_body(types::WALLPAPER_IMAGE)
+            .unwrap();
+        assert_eq!(back, picture);
+        assert_eq!(back.clone().sanitized(), picture);
+        assert!(!format!("{picture:?}").contains("255, 216"), "never prints the picture");
+
+        for why in wallpaper::WHYS {
+            let none = Wallpaper::without(why);
+            let back: Wallpaper = Envelope::new(types::WALLPAPER_IMAGE, &none).unwrap().body().unwrap();
+            assert_eq!(back.sanitized(), none, "{why}");
+        }
+        // What a PC can't take reads as "none".
+        assert_eq!(Wallpaper::without("melted").sanitized(), Wallpaper::without(wallpaper::NONE));
+        assert_eq!(
+            Wallpaper::picture(jpeg(wallpaper::MAX_BYTES + 1)).sanitized(),
+            Wallpaper::without(wallpaper::NONE)
+        );
+        assert_eq!(
+            Wallpaper::picture(b"GIF89a....".to_vec()).sanitized(),
+            Wallpaper::without(wallpaper::NONE)
+        );
+
+        let watch = WallpaperWatch { on: true };
+        let back: WallpaperWatch = Envelope::new(types::WALLPAPER_WATCH, &watch).unwrap().body().unwrap();
+        assert_eq!(back, watch);
+        assert!(
+            types::WALLPAPER_WATCH.starts_with("wallpaper.")
+                && types::WALLPAPER_IMAGE.starts_with("wallpaper.")
+        );
+    }
+
+    #[test]
+    fn wallpaper_messages_read_from_older_and_newer_peers() {
+        // An empty body (or none at all) reads as off and as no picture.
+        let watch: WallpaperWatch = Envelope::empty(types::WALLPAPER_WATCH).body().unwrap();
+        assert_eq!(watch, WallpaperWatch { on: false });
+        let image: Wallpaper = Envelope::empty(types::WALLPAPER_IMAGE).body().unwrap();
+        assert_eq!(image.sanitized(), Wallpaper::without(wallpaper::NONE));
+
+        // A newer phone's fields this version doesn't know are skipped.
+        use ciborium::Value;
+        let newer = Value::Map(vec![
+            (Value::Text("jpeg".into()), Value::Bytes(vec![0xFF, 0xD8, 0xFF, 0xDB, 1, 2, 3])),
+            (Value::Text("why".into()), Value::Text(String::new())),
+            (Value::Text("focus".into()), Value::Array(vec![Value::Float(0.5), Value::Float(0.4)])),
+        ]);
+        let image: Wallpaper = Envelope::new(types::WALLPAPER_IMAGE, &newer).unwrap().body().unwrap();
+        assert_eq!(image.jpeg.as_deref(), Some(&[0xFF, 0xD8, 0xFF, 0xDB, 1, 2, 3][..]));
+        let newer_watch = Value::Map(vec![
+            (Value::Text("on".into()), Value::Bool(true)),
+            (Value::Text("max_side".into()), Value::Integer(720.into())),
+        ]);
+        let watch: WallpaperWatch =
+            Envelope::new(types::WALLPAPER_WATCH, &newer_watch).unwrap().body().unwrap();
+        assert!(watch.on);
+
+        // No picture leaves the picture out on the wire, and no reason leaves `why` out.
+        let bytes =
+            Envelope::new(types::WALLPAPER_IMAGE, &Wallpaper::without(wallpaper::LIVE)).unwrap().to_cbor();
+        let value = Envelope::from_cbor(&bytes).unwrap().body_value().unwrap().unwrap();
+        assert_eq!(value, Value::Map(vec![(Value::Text("why".into()), Value::Text("live".into()))]));
     }
 }

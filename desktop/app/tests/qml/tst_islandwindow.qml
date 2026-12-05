@@ -74,9 +74,12 @@ Item {
             island.dismissedMedia = ({})
             island.recomputeMedia()
             Preferences.nectarIslandPcMedia = false
+            NotificationList.alertCount = 0
             NotificationList.count = 0
+            NotificationList.alertRevision = 0
             NotificationList.latestApp = ""
             NotificationList.latestTitle = ""
+            island.lastNotificationAlertRevision = 0
             Preferences.nectarIslandEdge = "top"
             Preferences.nectarIslandPosition = "center"
             Preferences.nectarIslandSize = 100
@@ -92,6 +95,12 @@ Item {
             island.claimed = false
             island.peeking = false
             island.peekMs = 3000
+            island.notificationToastMs = 4200
+            island.transferDoneMs = 3200
+            island.toastLeaveMs = 400
+            island.notificationToastActive = false
+            island.notificationToastExpired = false
+            island.transferDoneExpired = false
             island.dismissedTransfers = ({})
             island.allTransfersDismissed = false
             island.recomputeTransfer()
@@ -206,10 +215,18 @@ Item {
             }
         }
 
+        function postAlert(app, title, alertCount, totalCount) {
+            NotificationList.latestApp = app
+            NotificationList.latestTitle = title
+            const regular = alertCount !== undefined ? alertCount : Math.max(1, NotificationList.alertCount + 1)
+            NotificationList.alertCount = regular
+            NotificationList.count = totalCount !== undefined ? totalCount : Math.max(regular, NotificationList.count)
+            NotificationList.alertRevision += 1
+        }
+
         function test_in_the_menu_bar_notifications_stay_banners() {
             inTheMenuBar()
-            NotificationList.latestTitle = "Lunch?"
-            NotificationList.count = 1
+            postAlert("Signal", "Lunch?", 1, 1)
             compare(island.mode, "idle")
             verify(!island.takesAlerts)
             verify(!AppController.islandTakesAlerts)
@@ -433,14 +450,13 @@ Item {
         }
 
         function test_a_notification_says_which_app_it_is_from() {
-            NotificationList.latestApp = "Signal"
-            NotificationList.latestTitle = "Sam"
-            NotificationList.count = 1
+            postAlert("Signal", "Sam", 1, 1)
             compare(island.mode, "notification")
             compare(island.primaryLabel, "Sam")
             compare(island.secondaryLabel, "Signal")
-            NotificationList.count = 3
+            postAlert("Signal", "Sam", 3, 3)
             compare(island.secondaryLabel, "Signal · 3 notification(s)")
+            NotificationList.alertCount = 0
             NotificationList.count = 0
             NotificationList.latestApp = ""
             NotificationList.latestTitle = ""
@@ -515,7 +531,7 @@ Item {
                 const bottomEdge = pill.y + pill.height
                 verify(containsRect(island.inputRect, pill.x - 3, pill.y - 2, pill.width + 6, pill.height + 4),
                        "closed bottom pill inside input region")
-                compare(island.pillCut.y, pill.y - 4, "Windows pill cut follows bottom pill")
+                compare(island.pillCut.y, pill.y, "Windows pill cut follows bottom pill")
 
                 ring(true)
                 try {
@@ -543,25 +559,35 @@ Item {
             return null
         }
 
-        // On Windows the window is cut to the pill and its halo, so a PC that
-        // draws clear pixels black shows no box around it.
+        // On Windows the window is cut tight to the pill (no clear halo band
+        // around it), so a PC that draws clear pixels black shows no ring.
         function test_the_window_is_cut_to_the_pill_on_windows() {
             const pill = root.findByObjectName(island.contentItem, "islandPill")
+            const halo = root.findByObjectName(island.contentItem, "islandHalo")
+            const back = root.findByObjectName(island.contentItem, "islandBack")
             const region = regionOf(island)
             verify(region, "the InputRegion")
+            verify(halo !== null && back !== null)
             for (const open of [false, true]) {
                 ring(open)
                 const cut = island.pillCut
-                compare(cut.x, pill.x - 4)
-                compare(cut.y, pill.y - 4)
-                compare(cut.width, pill.width + 8)
-                compare(cut.height, pill.height + 8)
+                compare(cut.x, pill.x)
+                compare(cut.y, pill.y)
+                compare(cut.width, pill.width)
+                compare(cut.height, pill.height)
                 if (Qt.platform.os === "windows") {
                     compare(region.rect, cut, "follows the pill, open: " + open)
                     compare(region.radius, cut.height / 2, "a pill's round ends")
+                    verify(!halo.visible, "outer clear halo is hidden on Windows")
+                    if (open)
+                        verify(back.visible, "opaque backing sits behind the pill on Windows")
                 } else {
                     compare(region.rect, island.inputRect)
                     compare(region.radius, 0)
+                    if (open) {
+                        verify(halo.visible)
+                        verify(!back.visible)
+                    }
                 }
             }
             ring(false)
@@ -933,10 +959,9 @@ Item {
             ring(false)
             compare(island.mode, "idle")
 
-            NotificationList.latestApp = "Signal"
-            NotificationList.latestTitle = "Sam"
-            NotificationList.count = 1
+            postAlert("Signal", "Sam", 1, 1)
             compare(island.mode, "notification")
+            NotificationList.alertCount = 0
             NotificationList.count = 0
             compare(island.mode, "idle")
         }
@@ -1118,6 +1143,195 @@ Item {
                 compare(island.animating, true, "expanding from small restarts repaint clock")
             } finally {
                 AppController.reduceMotion = true
+            }
+        }
+
+        function test_hovering_a_notification_holds_it_until_the_pointer_leaves() {
+            island.notificationToastMs = 80
+            island.toastLeaveMs = 60
+            postAlert("WhatsApp", "Alice", 1, 1)
+            try {
+                compare(island.mode, "notification")
+                tryVerify(() => island.visible)
+                waitForRendering(island.contentItem)
+                const pill = root.findByObjectName(island.contentItem, "islandPill")
+                verify(pill !== null)
+                mouseMove(pill, 2, 2)
+                mouseMove(pill, pill.width / 2, pill.height / 2)
+                tryCompare(island, "expanded", true, 1500)
+
+                // Wait well past the normal toast timeout while hovering: stays visible.
+                wait(180)
+                compare(island.mode, "notification", "notification stays while hovered")
+                verify(island.notificationToastExpired)
+
+                // Leaving hover dismisses it cleanly after the short leave grace.
+                mouseMove(island.contentItem, 0, 0)
+                tryCompare(island, "mode", "idle", 1500)
+            } finally {
+                mouseMove(island.contentItem, 0, 0)
+                NotificationList.alertCount = 0
+                NotificationList.count = 0
+            }
+        }
+
+        function test_hovering_a_finished_transfer_holds_it_until_the_pointer_leaves() {
+            island.transferDoneMs = 80
+            island.toastLeaveMs = 60
+            const row = start("t1", "report.pdf")
+            try {
+                setStatus(row, "done")
+                compare(island.mode, "transfer")
+                verify(island.transferJustFinished)
+                tryVerify(() => island.visible)
+                waitForRendering(island.contentItem)
+                const pill = root.findByObjectName(island.contentItem, "islandPill")
+                verify(pill !== null)
+                mouseMove(pill, 2, 2)
+                mouseMove(pill, pill.width / 2, pill.height / 2)
+                tryCompare(island, "expanded", true, 1500)
+
+                wait(180)
+                compare(island.mode, "transfer", "finished transfer banner stays while hovered")
+                verify(island.transferDoneExpired)
+
+                mouseMove(island.contentItem, 0, 0)
+                tryCompare(island, "mode", "idle", 1500)
+                verify(!island.transferJustFinished)
+            } finally {
+                mouseMove(island.contentItem, 0, 0)
+            }
+        }
+
+        function test_a_second_notification_re_peeks_under_step_aside() {
+            AppController.islandAwareForTest = true
+            AppController.islandCoverForTest = 1
+            island.peekMs = 80
+            island.notificationToastMs = 4000
+            postAlert("WhatsApp", "First", 1, 1)
+            try {
+                tryCompare(island, "cover", 1)
+                island.peek()
+                compare(island.peeking, true)
+                tryCompare(island, "small", true, 1000)
+
+                // Second notification arrives while the first toast is still active: peeks again.
+                postAlert("WhatsApp", "Second", 2, 2)
+                compare(island.peeking, true, "second notification peeks again")
+                verify(!island.small)
+            } finally {
+                NotificationList.alertCount = 0
+                NotificationList.count = 0
+            }
+        }
+
+        function test_small_pill_uses_a_concentric_icon_and_shows_a_label_when_it_fits() {
+            underAWindow()
+            verify(island.small)
+            waitForRendering(island.contentItem)
+
+            const pill = root.findByObjectName(island.contentItem, "islandPill")
+            const slot = root.findByObjectName(island.contentItem, "compactLeftSlot")
+            const titleClip = root.findByObjectName(island.contentItem, "compactTitleClip")
+            const titleTxt = root.findByObjectName(island.contentItem, "compactTitleTxt")
+            verify(pill !== null && slot !== null && titleClip !== null && titleTxt !== null)
+
+            // 22x22 icon centered with 4 px padding on left/top/bottom inside the 30 px pill.
+            compare(slot.width, 22)
+            compare(slot.height, 22)
+            const slotPos = slot.mapToItem(pill, 0, 0)
+            compare(slotPos.x, 4)
+            compare(slotPos.y, 4)
+
+            // Media shows its short song title calmly in the middle instead of blank space.
+            verify(titleClip.visible && titleClip.width >= 24)
+            compare(titleTxt.text, "Song")
+            verify(!titleClip.shouldMarquee, "no marquee in small pill")
+
+            // Notification shows its title in the small pill too.
+            MediaList.clear()
+            island.recomputeMedia()
+            island.peekMs = 50
+            postAlert("WhatsApp", "Alice", 1, 1)
+            try {
+                tryCompare(island, "small", true, 1000)
+                waitForRendering(island.contentItem)
+                verify(titleClip.visible && titleClip.width >= 24)
+                compare(titleTxt.text, "Alice")
+            } finally {
+                NotificationList.alertCount = 0
+                NotificationList.count = 0
+            }
+        }
+
+        function test_live_updates_do_not_flash_blank_or_stale_notification_toasts() {
+            island.notificationToastMs = 60
+            // A Live Update increases total feed count without bumping alertCount or alertRevision.
+            NotificationList.count = 1
+            compare(island.mode, "idle", "live update alone never flashes a blank notification toast")
+
+            // A real regular notification arrives while the Live Update is in the feed.
+            postAlert("WhatsApp", "Alice", 1, 2)
+            try {
+                compare(island.mode, "notification")
+                compare(island.primaryLabel, "Alice")
+                compare(island.secondaryLabel, "WhatsApp", "live updates are not counted in the badge")
+                tryCompare(island, "mode", "idle", 1500)
+
+                // Another Live Update arrives later: must not re-flash the older WhatsApp alert.
+                NotificationList.count = 3
+                compare(island.mode, "idle", "live update never re-flashes an older regular notification")
+            } finally {
+                NotificationList.alertCount = 0
+                NotificationList.count = 0
+            }
+        }
+
+        function test_same_key_notification_update_wakes_and_re_peeks_the_island() {
+            island.notificationToastMs = 60
+            postAlert("WhatsApp", "Alice", 1, 1)
+            try {
+                compare(island.mode, "notification")
+                tryCompare(island, "mode", "idle", 1500)
+
+                // A follow-up message updates the same key: counts stay 1, alertRevision bumps.
+                island.notificationToastMs = 4000
+                postAlert("WhatsApp", "Alice · Second message", 1, 1)
+                compare(island.mode, "notification", "same-key update wakes the Island when count stays 1")
+                compare(island.primaryLabel, "Alice · Second message")
+                compare(island.secondaryLabel, "WhatsApp")
+
+                // Under step-aside, another same-key update re-peeks the shrunk pill.
+                AppController.islandAwareForTest = true
+                AppController.islandCoverForTest = 1
+                island.peekMs = 80
+                tryCompare(island, "cover", 1)
+                island.peek()
+                tryCompare(island, "small", true, 1000)
+
+                postAlert("WhatsApp", "Alice · Third message", 1, 1)
+                compare(island.peeking, true, "same-key update re-peeks under step-aside")
+                verify(!island.small)
+                compare(island.primaryLabel, "Alice · Third message")
+            } finally {
+                NotificationList.alertCount = 0
+                NotificationList.count = 0
+            }
+        }
+
+        function test_dismissing_the_last_regular_notification_clears_the_toast_while_a_live_update_remains() {
+            NotificationList.count = 1
+            postAlert("WhatsApp", "Alice", 1, 2)
+            try {
+                compare(island.mode, "notification")
+                NotificationList.latestApp = ""
+                NotificationList.latestTitle = ""
+                NotificationList.alertCount = 0
+                NotificationList.count = 1
+                compare(island.mode, "idle", "dismissing the last regular alert clears Island even with a live update left")
+            } finally {
+                NotificationList.alertCount = 0
+                NotificationList.count = 0
             }
         }
     }

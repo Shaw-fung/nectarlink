@@ -206,6 +206,10 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
     private val sms = PhoneSms(this.context) {
         enqueueNotificationOp { it.smsChanged(null) }
     }
+    // A new home-screen wallpaper: the PCs that show it get it again (docs/protocol/wallpaper.md).
+    private val wallpaper = app.nectarlink.android.wallpaper.PhoneWallpaper(this.context) {
+        enqueueNotificationOp { it.wallpaperChanged() }
+    }
     private val calls = PhoneCalls(
         this.context,
         onChange = { call ->
@@ -467,10 +471,18 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
         val display: Int? = null,
     )
 
+    /** Windows' secure desktop is up on [pcId] (a UAC prompt or Ctrl+Alt+Del, or with [locked] the lock screen). */
+    data class PcMirrorSecureScreenState(
+        val pcId: String,
+        val locked: Boolean,
+    )
+
     private val _pcMirrorConfig = MutableStateFlow<PcMirrorConfigState?>(null)
     val pcMirrorConfig: StateFlow<PcMirrorConfigState?> = _pcMirrorConfig.asStateFlow()
     private val _pcMirrorCaptureFailed = MutableStateFlow<String?>(null)
     val pcMirrorCaptureFailed: StateFlow<String?> = _pcMirrorCaptureFailed.asStateFlow()
+    private val _pcMirrorSecureScreen = MutableStateFlow<PcMirrorSecureScreenState?>(null)
+    val pcMirrorSecureScreen: StateFlow<PcMirrorSecureScreenState?> = _pcMirrorSecureScreen.asStateFlow()
 
     @Volatile private var lastPcMirrorKeyframe: PcMirrorPacket? = null
     private val pcMirrorConfigCount = java.util.concurrent.atomic.AtomicLong(0)
@@ -747,9 +759,11 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                         if (anyOnline) {
                             signal.start()
                             toggles.start()
+                            wallpaper.start()
                         } else {
                             signal.stop()
                             toggles.stop()
+                            wallpaper.stop()
                             NotificationListener.setPcActive(false)
                         }
                         applyWatchers(PhoneWatchers.of(anyOnline, hasPhotoAccess, hasContactsAccess, PhoneSms.canRead(context)))
@@ -810,6 +824,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 _state.value.keyboardFromPc.forEach { pcId ->
                     app.nectarlink.android.banking.AssistOnDemand.typing(context, pcId, false)
                 }
+                app.nectarlink.android.banking.AssistOnDemand.noPointers(context)
                 runCatching { Elevated.stop() }
 
                 withContext(Dispatchers.Main) {
@@ -821,6 +836,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                     sms.stop()
                     signal.stop()
                     toggles.stop()
+                    wallpaper.stop()
                     photos.stop()
                     NotificationListener.setPcActive(false)
                     phoneMedia.stop()
@@ -940,6 +956,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                         scope.launch { node?.networkChanged() }
                     }
                     val prevPhotos = _state.value.photoAccess
+                    val prevAllFiles = _state.value.storageAllFilesAccess
                     val currentNode = node
                     val pcToggles = currentNode?.let { perPcToggles(it, _state.value.devices.map { d -> d.id }) }
                     _state.update {
@@ -990,12 +1007,15 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                             val anyOnline = _state.value.devices.any { it.online }
                             if (granted) phoneMedia.start() else phoneMedia.stop()
                             if (anyOnline) toggles.start() else toggles.stop()
+                            if (anyOnline) wallpaper.start() else wallpaper.stop()
                             if (PhoneCalls.canFollow(context) || PhoneCalls.canReadLog(context)) calls.start() else calls.stop()
                             applyWatchers(PhoneWatchers.of(anyOnline, photoAccess, contactsAccess, PhoneSms.canRead(context)))
                         }
                         enqueueNotificationOp {
                             it.updatePower(powerLevel(), capabilities(_state.value.notificationAccess))
                             if (photoAccess && (!prevPhotos || photoPartialAccess)) it.photosChanged()
+                            // What may be read of the wallpaper follows these (PhoneWallpaper.blockedBy).
+                            if (photoAccess != prevPhotos || storageAllFilesAccess != prevAllFiles) it.wallpaperChanged()
                         }
                     }
                 }
@@ -1124,15 +1144,29 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 if (lastPcMirrorKeyframe?.pcId == event.id) {
                     lastPcMirrorKeyframe = null
                 }
+                if (_pcMirrorSecureScreen.value?.pcId == event.id) {
+                    _pcMirrorSecureScreen.value = null
+                }
             }
             is Event.PcMirrorCaptureFailed -> {
+                if (_pcMirrorSecureScreen.value?.pcId == event.id) {
+                    _pcMirrorSecureScreen.value = null
+                }
                 _pcMirrorCaptureFailed.value = event.id
+            }
+            is Event.PcMirrorSecureScreen -> {
+                if (event.on) {
+                    _pcMirrorSecureScreen.value = PcMirrorSecureScreenState(pcId = event.id, locked = event.locked)
+                } else if (_pcMirrorSecureScreen.value?.pcId == event.id) {
+                    _pcMirrorSecureScreen.value = null
+                }
             }
             // A PC that's gone isn't playing for this phone anymore; it
             // sends what plays when it's back.
             is Event.LinkChanged -> {
                 if (event.link is Link.Offline) {
                     app.nectarlink.android.banking.AssistOnDemand.typing(context, event.id, false)
+                    app.nectarlink.android.banking.AssistOnDemand.pointer(context, event.id, false)
                     app.nectarlink.android.mirror.SoftKeyboardHider.onSessionEnded(event.id)
                     scope.launch(Dispatchers.Default) {
                         pcMedia.update(event.id, "", emptyList())
@@ -1150,6 +1184,9 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                     }
                     if (lastPcMirrorKeyframe?.pcId == event.id) {
                         lastPcMirrorKeyframe = null
+                    }
+                    if (_pcMirrorSecureScreen.value?.pcId == event.id) {
+                        _pcMirrorSecureScreen.value = null
                     }
                 }
                 // Only a link that came up, or moved to another path, starts the work of a
@@ -1190,6 +1227,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 ?.updater?.onHint(event.channel, event.version)
             is Event.DeviceRemoved -> {
                 app.nectarlink.android.banking.AssistOnDemand.typing(context, event.id, false)
+                app.nectarlink.android.banking.AssistOnDemand.pointer(context, event.id, false)
                 app.nectarlink.android.mirror.SoftKeyboardHider.onSessionEnded(event.id)
                 sessionEpochs.remove(event.id)
                 wakeTimers.remove(event.id)?.cancel()
@@ -1259,10 +1297,10 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             is Event.DiagLogAsked ->
                 app.nectarlink.android.diag.LogRequests.show(context, event.id, _state.value.nameOf(event.id).orEmpty())
             is Event.ReportLogArrived -> _reportLogs.tryEmit(event.id)
-            // A laptop running low is said here, as the PC says it about the phone.
+            // Battery alerts for paired PCs, phones and tablets (#1098).
             is Event.Battery -> {
-                val (peer, name) = peerOf(event.id)
-                if (!peer) app.nectarlink.android.notifications.PcBatteryAlerts.onBattery(context, event.id, name, event.battery)
+                val (_, name) = peerOf(event.id)
+                app.nectarlink.android.notifications.PcBatteryAlerts.onBattery(context, event.id, name, event.battery)
             }
             else -> {}
         }
@@ -2842,6 +2880,8 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             listOf("media.watch") +
             // Shows a paired phone's or tablet's notifications.
             listOf("notify.show") +
+            // Sends its home-screen wallpaper to a PC that shows it, or says why it can't.
+            listOf(app.nectarlink.android.wallpaper.PhoneWallpaper.CAPABILITY) +
             // Phone as microphone: asks for the permission when a PC first wants it.
             (if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)) listOf("mic.stream") else emptyList()) +
             toggles.capabilities() +
@@ -3541,6 +3581,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
         window: String? = null,
     ): Job? = enqueuePcMirrorRequest { node ->
         _pcMirrorCaptureFailed.compareAndSet(id, null)
+        if (_pcMirrorSecureScreen.value?.pcId == id) _pcMirrorSecureScreen.value = null
         if (clearCachedVideo) clearPcMirrorVideo(id)
         try {
             node.startPcMirror(
@@ -3562,6 +3603,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
     /** Stops an active PC-to-phone screen mirror session (`mirror.stop`, session 0). */
     fun stopPcMirror(id: String) {
         _pcMirrorCaptureFailed.compareAndSet(id, null)
+        if (_pcMirrorSecureScreen.value?.pcId == id) _pcMirrorSecureScreen.value = null
         clearPcMirrorVideo(id)
         enqueuePcMirrorRequest { node ->
             node.mirrorStop(id, 0u)

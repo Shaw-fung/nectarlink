@@ -41,7 +41,7 @@ Tap **Control PC** on the Android Home screen. The first time you open it, click
 
 #### Air Mouse Mode
 
-- Hold your thumb on the center pad and tilt your phone in the air. NectarLink reads your phone's gyroscope with hand-tremor filtering to move the PC cursor accurately where you point.
+- Hold your thumb on the center pad and tilt your phone in the air, or turn **Keep aiming** on below the pad so you can move the pointer and click **Left** and **Right** with one hand without holding the pad. NectarLink reads your phone's gyroscope with hand-tremor filtering to move the PC cursor accurately where you point, and turns **Keep aiming** off automatically when you leave the app or lock the phone.
 - Tap the pad while holding to left-click, and release the pad to park the cursor. Tap with two fingers to right-click.
 - Drag two fingers on the pad to scroll, up and down or sideways, or drag the scroll wheel strip beside the pad. The cursor holds still while you scroll. (If your phone does not have a gyroscope sensor, NectarLink lets you know and suggests Touchpad mode.)
 
@@ -69,6 +69,7 @@ With **Share PC screen to phone** and **Remote mouse, keyboard & Deck** on for t
 - **Choose what to share** (on a Windows PC) opens a picker with a preview of each screen. Its **Applications** tab lists the PC's open app windows: pick one and the phone shows only that app, view-only and without sound. If an app closes while you watch, the phone asks you to pick again.
 - The quality button sets the resolution (480p, 720p or 1080p) and the frame rate (15, 30 or 60 fps). The phone's **Settings › Screen** sets what a new stream starts with. If the PC sets its own under **Settings › Screen › This PC's screen on your phones**, the PC's choice wins.
 - On a Windows PC with more than one screen, **Screen** goes to the next one. You can also swipe sideways on the picture with three fingers: left for the next screen, right for the one before. Let go before a quarter of the way to stay where you are. A small bar at the top of the picture shows one shape per screen, with the one on show lit.
+- On Windows, User Account Control prompts, the Ctrl+Alt+Del screen and the lock screen run on Windows' secure desktop, which an app running as your user cannot view or control. While one is up, the phone holds the last picture and says why; once you answer or unlock it on the PC, the picture and control come back on their own. Windows also blocks a normal app from clicking or typing into an elevated (administrator) window until focus moves to a normal window.
 
 #### Gamepad
 
@@ -101,7 +102,7 @@ With the phone on a stand beside your monitor, the PC's mouse can go over the ed
 3. Push the mouse past that edge of the screen. The phone shows a pointer where it came in, and the mouse and keyboard work there: click, scroll, type, Ctrl+C, Ctrl+X, Ctrl+A, and Ctrl+V types what's on the PC's clipboard. Esc is Back, the Windows key is Home, and a mouse's back button is Back.
 4. Move the pointer back past the phone's edge facing the PC to return. **Ctrl+Alt+Esc** brings the mouse back from anywhere, and it comes back by itself if the phone disconnects.
 
-While it's on the phone, Android's pointer acceleration is off (it's given back after), so the PC can follow the pointer. The PC's cursor waits in the middle of the screen it left.
+While it's on the phone, Android's pointer acceleration is off on Android 15 and newer (it's given back after), so the PC can follow the pointer. Older Android speeds the pointer up with fast moves, and Android 13 and older can't tell the PC where it is, so there the mouse comes back only once the pointer can't be anywhere but the edge facing the PC: if it doesn't come back at once, push a little more. The PC's cursor waits in the middle of the screen it left.
 
 #### One mouse and keyboard for two PCs, over the screen edge
 

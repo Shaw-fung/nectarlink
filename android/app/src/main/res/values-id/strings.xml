@@ -661,9 +661,11 @@
     <string name="channel_updates">Pembaruan</string>
     <string name="channel_report_requests">Permintaan laporan masalah</string>
     <string name="channel_report_replies">Balasan atas laporan Anda</string>
-    <string name="channel_pc_battery">Baterai PC</string>
+    <string name="channel_pc_battery">Baterai perangkat</string>
     <string name="pc_battery_low_title">Baterai %1$s lemah</string>
     <string name="pc_battery_low_text">Tersisa %1$d%%. Segera isi daya.</string>
+    <string name="device_battery_full_title">%1$s terisi penuh</string>
+    <string name="device_battery_full_text">Anda dapat mencabut pengisi dayanya.</string>
     <string name="channel_device_control">Kendali dari ponsel lain</string>
     <string name="channel_chat">Obrolan</string>
 
@@ -676,6 +678,8 @@
     <string name="remote_air_hold">Tahan untuk membidik %1$s</string>
     <string name="remote_air_active">Bergerak di %1$s · miringkan ponsel atau ketuk untuk klik</string>
     <string name="remote_air_hint">Tahan bantalan dan miringkan ponsel untuk menggerakkan penunjuk · Ketuk bantalan untuk klik · Seret dua jari untuk menggulir</string>
+    <string name="remote_air_keep_aiming">Tetap mengarah</string>
+    <string name="remote_air_keep_aiming_hint">Gerakkan kursor tanpa menahan bidang sentuh</string>
     <string name="remote_air_no_gyro_title">Ponsel ini tidak punya giroskop</string>
     <string name="remote_air_no_gyro_text">Air mouse memakai giroskop untuk mengikuti kemiringan ponsel. Gunakan mode Touchpad.</string>
     <string name="remote_scroll_strip">Roda gulir: seret ke atas atau ke bawah untuk menggulir di PC</string>
@@ -1863,6 +1867,8 @@
     <string name="settings_reset_home_all_hint">Mengembalikan kartu dan urutan bawaan untuk setiap perangkat yang dipasangkan.</string>
     <string name="settings_reset_home_all_snackbar">Beranda diatur ulang di semua perangkat</string>
     <string name="pc_mirror_source_unavailable">Sumber ini tidak tersedia. Pilih lagi yang ingin dibagikan.</string>
+    <string name="pc_mirror_secure_screen">Windows meminta izin di PC. Jawab di sana, lalu kontrol akan kembali.</string>
+    <string name="pc_mirror_pc_locked">PC terkunci. Buka kunci di sana, lalu kontrol akan kembali.</string>
     <string name="pc_mirror_zoom">Perbesar</string>
     <string name="pc_mirror_choose_source">Pilih yang ingin dibagikan</string>
     <string name="pc_mirror_entire_screen">Seluruh layar</string>

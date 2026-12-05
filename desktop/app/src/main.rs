@@ -18,6 +18,7 @@ mod battery;
 mod bridge;
 mod call_audio;
 mod call_audio_test;
+mod call_volume;
 mod calls;
 mod camera_window;
 mod chat;
@@ -32,6 +33,7 @@ mod discord_presence;
 mod doctor;
 mod feed;
 mod folder_sync;
+mod fonts;
 mod gamepad;
 mod home_layout;
 mod hotspot;
@@ -48,7 +50,9 @@ mod logging;
 mod mark;
 mod media;
 mod media_file;
-#[cfg(any(windows, target_os = "linux"))]
+// The media icon's logic. macOS has no media icon, but its tray clicks
+// (#1100) use the click and player-app choices.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod media_tray;
 #[cfg(any(target_os = "macos", test))]
 mod menu_bar_island;
@@ -72,6 +76,7 @@ mod phone_files;
 mod phone_install;
 mod phone_mic;
 mod phone_picker;
+mod phone_picture;
 mod phone_sound;
 mod photo_backup;
 mod photos;
@@ -726,12 +731,16 @@ fn uninstall() {
 
 /// Marks this run as started and logs how the last one ended. A run that
 /// ended badly without a crash record of its own may have crashed outside
-/// Rust; Windows' record of that is looked for in the background.
+/// Rust: its own note of that and Windows' record are looked for in the
+/// background. Then this run notes such a crash too (#1099).
 fn note_previous_run(diag_dir: &Path) {
     use nectarlink_core::diag::crash;
     let version = env!("CARGO_PKG_VERSION");
     use nectarlink_core::diag::health::{self, Code, Feature};
     health::init(diag_dir);
+    // Before this run can write its own; it goes even after a clean run.
+    let note = crash_events::take_note(diag_dir);
+    crash_events::install(diag_dir);
     let Some(previous) = crash::begin_run(diag_dir, version) else { return };
     if previous.clean {
         return;
@@ -743,7 +752,7 @@ fn note_previous_run(diag_dir: &Path) {
     }
     std::thread::Builder::new()
         .name("crash-events".into())
-        .spawn(move || match crash_events::native_crash_since(previous.started, &previous.version) {
+        .spawn(move || match crash_events::native_crash_since(previous.started, &previous.version, note) {
             Some(record) => {
                 tracing::warn!(sig = %record.sig, kind = %record.kind, version = %previous.version, "the last run crashed");
                 crash::record(&record);
@@ -962,6 +971,12 @@ fn main() -> ExitCode {
     note_previous_run(&data_dir.join("diag"));
     // Before any window: toasts and the taskbar both go by this ID.
     win::toast::set_process_id();
+
+    // Qt adopts the first thread that touches QThread as its main thread.
+    // Register this one before the Linux background services can call Qt.
+    #[cfg(target_os = "linux")]
+    bridge::native::ffi::register_qt_main_thread();
+
     // Logging out or shutting down sends SIGTERM: quit as Quit does, so
     // phone storage is unmounted instead of left behind.
     #[cfg(target_os = "linux")]
@@ -1030,6 +1045,8 @@ fn main() -> ExitCode {
     // Speakers muted for a phone when NectarLink last stopped come back (#1082).
     pc_mute::recover();
     pc_mute::set_wanted(settings.mute_while_watched);
+    // And a volume lowered for a call goes back to where it was (#1090).
+    call_volume::recover();
     settings.apply_runtime();
     clipboard::set_auto_send(settings.auto_clipboard);
     clipboard::set_history_enabled(settings.clipboard_history);
@@ -1043,7 +1060,7 @@ fn main() -> ExitCode {
     notifications::set_sync_dnd(settings.sync_dnd);
     notifications::set_hold_when_locked(settings.hold_when_locked);
     notifications::start_lock_watch();
-    calls::set_pause_media_on_call(settings.pause_media_on_call);
+    calls::set_call_media(&settings.call_media, settings.call_media_skip_quiet);
     media::set_exclusive_playback(settings.exclusive_playback);
     discord_presence::set_enabled(settings.discord_presence);
     recordings::init(&settings);
@@ -1258,6 +1275,7 @@ fn main() -> ExitCode {
     quit.at(Step::PcSound);
     pc_audio_stream::set_enabled(false);
     pc_mute::close();
+    call_volume::close();
     quit.at(Step::PcMirror);
     pc_mirror::stop_all();
     quit.at(Step::Photos);

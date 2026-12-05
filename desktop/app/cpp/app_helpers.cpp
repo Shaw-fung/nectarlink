@@ -308,6 +308,11 @@ void qtLogMessageHandler(QtMsgType type, const QMessageLogContext &ctx, const QS
 }
 } // namespace
 
+void register_qt_main_thread()
+{
+    (void)QThread::currentThread();
+}
+
 void prepare_qt(rust::Str log_dir)
 {
     qmlLogDir() = QString::fromUtf8(log_dir.data(), static_cast<qsizetype>(log_dir.size()));
@@ -468,6 +473,11 @@ rust::Vec<rust::String> ui_font_families(rust::Str language)
     return out;
 }
 
+bool font_family_installed(rust::Str family)
+{
+    return QFontDatabase::hasFamily(QString::fromUtf8(family.data(), static_cast<qsizetype>(family.size())));
+}
+
 void trim_memory_caches()
 {
     clear_idle_video_frames();
@@ -490,6 +500,21 @@ void trim_memory_caches()
 
 bool start_external_drag(rust::Str file_path, rust::Str text_fallback)
 {
+    QGuiApplication *app = qobject_cast<QGuiApplication *>(QCoreApplication::instance());
+    if (!app || QThread::currentThread() != app->thread())
+        return false;
+    // QDrag::exec runs a nested OS event loop; refuse re-entrant calls so a
+    // second drag cannot tear down Qt's active QDragManager (#1143).
+    static bool inDrag = false;
+    if (inDrag)
+        return false;
+    struct DragGuard {
+        bool &flag;
+        ~DragGuard() { flag = false; }
+    };
+    inDrag = true;
+    DragGuard guard { inDrag };
+
     const QString path = QString::fromUtf8(file_path.data(), static_cast<qsizetype>(file_path.size())).trimmed();
     const QString text = QString::fromUtf8(text_fallback.data(), static_cast<qsizetype>(text_fallback.size()));
     if (path.isEmpty() && text.isEmpty())
@@ -499,10 +524,22 @@ bool start_external_drag(rust::Str file_path, rust::Str text_fallback)
     QPixmap dragPixmap;
     if (!path.isEmpty() && QFileInfo::exists(path)) {
         mime->setUrls({QUrl::fromLocalFile(path)});
-        QImage img(path);
-        if (!img.isNull()) {
-            mime->setImageData(img);
-            dragPixmap = QPixmap::fromImage(img.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        // Decode only a small drag preview instead of a full multi-megapixel
+        // camera image on the GUI thread; targets receive the original file URL.
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        const QSize srcSize = reader.size();
+        if (srcSize.isValid()) {
+            QSize thumbSize = srcSize;
+            thumbSize.scale(96, 96, Qt::KeepAspectRatio);
+            if (!thumbSize.isEmpty())
+                reader.setScaledSize(thumbSize);
+        }
+        QImage preview = reader.read();
+        if (!preview.isNull()) {
+            if (preview.width() > 96 || preview.height() > 96)
+                preview = preview.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            dragPixmap = QPixmap::fromImage(preview);
         }
     } else if (!text.isEmpty()) {
         mime->setText(text);
@@ -511,7 +548,10 @@ bool start_external_drag(rust::Str file_path, rust::Str text_fallback)
         return false;
     }
 
-    QDrag drag(QGuiApplication::instance());
+    QObject *dragSource = QGuiApplication::focusWindow();
+    if (!dragSource)
+        dragSource = app;
+    QDrag drag(dragSource);
     drag.setMimeData(mime);
     if (!dragPixmap.isNull())
         drag.setPixmap(dragPixmap);
@@ -740,6 +780,50 @@ rust::Vec<uint8_t> shrink_image_jpeg(rust::Slice<const uint8_t> bytes, int32_t m
         // JPEG has no transparency: lay the picture on white.
         QImage flat(image.size(), QImage::Format_RGB32);
         flat.fill(Qt::white);
+        QPainter painter(&flat);
+        painter.drawImage(0, 0, image);
+        painter.end();
+        image = flat;
+    }
+    QByteArray encoded;
+    QBuffer output(&encoded);
+    if (!output.open(QIODevice::WriteOnly) || !image.save(&output, "JPEG", quality))
+        return result;
+    result.reserve(static_cast<size_t>(encoded.size()));
+    for (char byte : encoded)
+        result.push_back(static_cast<uint8_t>(byte));
+    return result;
+}
+
+rust::Vec<uint8_t> cover_image_jpeg(rust::Slice<const uint8_t> bytes, int32_t width, int32_t height, int32_t quality)
+{
+    rust::Vec<uint8_t> result;
+    if (bytes.empty() || width <= 0 || height <= 0)
+        return result;
+    QByteArray source(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()));
+    QBuffer input(&source);
+    if (!input.open(QIODevice::ReadOnly))
+        return result;
+    QImageReader reader(&input);
+    // A photo's orientation is in its metadata; the copy has none, so apply it.
+    reader.setAutoTransform(true);
+    // As decode_image: a compressed picture can describe far more pixels than
+    // its bytes suggest.
+    constexpr qint64 MAX_PIXELS = 100000000;
+    const QSize size = reader.size();
+    if (size.isValid() && static_cast<qint64>(size.width()) * size.height() > MAX_PIXELS)
+        return result;
+    QImage image = reader.read();
+    if (image.isNull())
+        return result;
+    // Scaled so it covers the frame, then its middle cut out.
+    image = image.scaled(width, height, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+    const int x = qMax(0, (image.width() - width) / 2);
+    const int y = qMax(0, (image.height() - height) / 2);
+    image = image.copy(x, y, width, height);
+    if (image.hasAlphaChannel()) {
+        QImage flat(image.size(), QImage::Format_RGB32);
+        flat.fill(Qt::black);
         QPainter painter(&flat);
         painter.drawImage(0, 0, image);
         painter.end();

@@ -436,6 +436,8 @@
 <string name="remote_air_hold">Giữ để trỏ vào %1$s</string>
 <string name="remote_air_active">Đang điều khiển trên %1$s · nghiêng điện thoại hoặc chạm để nhấp</string>
 <string name="remote_air_hint">Giữ khu vực cảm ứng và nghiêng điện thoại để di chuyển con trỏ · Chạm để nhấp · Kéo hai ngón tay để cuộn</string>
+    <string name="remote_air_keep_aiming">Giữ chế độ điều khiển</string>
+    <string name="remote_air_keep_aiming_hint">Di chuyển con trỏ mà không cần giữ vào vùng cảm ứng</string>
     <string name="gamepad_open">Tay cầm</string>
     <string name="gamepad_title">Tay cầm cho %1$s</string>
     <string name="gamepad_close">Đóng</string>
@@ -483,6 +485,8 @@
 <string name="pc_mirror_connecting">Đang kết nối với %1$s…</string>
 <string name="pc_mirror_capture_failed">Không thể chia sẻ màn hình. Hãy mở khóa PC, kiểm tra quyền chia sẻ và thử lại.</string>
 <string name="pc_mirror_source_unavailable">Nguồn này không khả dụng. Hãy chọn lại nội dung muốn chia sẻ.</string>
+<string name="pc_mirror_secure_screen">Windows đang yêu cầu cấp quyền trên PC. Hãy trả lời tại đó rồi quyền điều khiển sẽ trở lại.</string>
+<string name="pc_mirror_pc_locked">PC đang bị khóa. Hãy mở khóa tại đó rồi quyền điều khiển sẽ trở lại.</string>
 <string name="pc_mirror_fullscreen">Toàn màn hình</string>
 <string name="pc_mirror_zoom">Thu phóng</string>
 <string name="pc_mirror_exit_fullscreen">Thoát toàn màn hình</string>
@@ -1603,9 +1607,11 @@
     <string name="report_peer_offline">%1$s chưa kết nối, nên chỉ có thông tin đã chia sẻ khi ghép nối.</string>
     <string name="report_peer_old">%1$s cần cập nhật để thêm thông tin của nó.</string>
     <string name="channel_report_replies">Phản hồi cho báo cáo của bạn</string>
-    <string name="channel_pc_battery">Pin máy tính</string>
+    <string name="channel_pc_battery">Pin thiết bị</string>
     <string name="pc_battery_low_title">Pin của %1$s sắp hết</string>
     <string name="pc_battery_low_text">Còn %1$d%% pin. Hãy sạc sớm.</string>
+    <string name="device_battery_full_title">%1$s đã sạc đầy</string>
+    <string name="device_battery_full_text">Bạn có thể rút sạc.</string>
     <string name="report_reply_title">Có phản hồi cho báo cáo của bạn</string>
     <string name="report_closed_title">Báo cáo của bạn đã được đóng</string>
     <string name="crash_card_sent">Cảm ơn, đã gửi báo cáo sự cố treo</string>

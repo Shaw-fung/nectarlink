@@ -241,9 +241,9 @@ Item {
         // Sections by name too, so "camera" finds Camera.
         for (let i = 0; i < categories.length; i++)
             rows.push({ section: categories[i].id, title: categories[i].title, description: categories[i].subtitle, item: null })
-        // Quit NectarLink, at the foot of the sidebar or the page.
-        rows.push({ section: "quit", title: qsTr("Quit NectarLink"),
-                    description: qsTr("Stop running on this PC until you open it again"), item: null,
+        // Quit NectarLink, at the foot of General.
+        rows.push({ section: "general", title: qsTr("Quit NectarLink"),
+                    description: qsTr("Stop running on this PC until you open it again"), item: quitFooter,
                     keywords: "quit exit close stop shut down " + qsTr("quit exit close stop shut down") })
         const matches = (row) => {
             const text = (row.title + " " + row.description + " " + (row.keywords || "") + " "
@@ -328,6 +328,10 @@ Item {
             const pos = row.mapToItem(column, 0, 0)
             const max = Math.max(0, contentFlickable.contentHeight - contentFlickable.height)
             contentFlickable.contentY = Math.max(0, Math.min(max, pos.y + column.y - 24))
+            if (row === quitFooter) {
+                quitFooter.flash()
+                return
+            }
             rowFlash.x = pos.x - 6
             rowFlash.y = pos.y - 4
             rowFlash.width = row.width + 12
@@ -539,10 +543,13 @@ Item {
         onAccepted: folderSyncSheet.pcBase = Preferences.localFolder(selectedFolder.toString())
     }
 
+    // Both open in the folder used now, a real folder on a drive, and pass
+    // on where the picker ended up if it names no folder of its own (#1102).
     FolderDialog {
         id: recordingsFolderPicker
         title: qsTr("Save recordings in")
-        onAccepted: Preferences.chooseRecordingsFolder(selectedFolder.toString())
+        currentFolder: Preferences.folderUrl(Preferences.recordingsFolder)
+        onAccepted: Preferences.chooseRecordingsFolder(page.pickedFolder(recordingsFolderPicker))
     }
 
     FileDialog {
@@ -572,17 +579,25 @@ Item {
     FolderDialog {
         id: receivedFolderPicker
         title: qsTr("Save received files in")
-        onAccepted: Preferences.chooseReceivedFolder(selectedFolder.toString())
+        currentFolder: Preferences.folderUrl(Preferences.receivedFolder)
+        onAccepted: Preferences.chooseReceivedFolder(page.pickedFolder(receivedFolderPicker))
+    }
+
+    // The folder a FolderDialog was accepted with, as a URL string.
+    function pickedFolder(dialog) {
+        const picked = dialog.selectedFolder.toString()
+        return picked.length > 0 ? picked : dialog.currentFolder.toString()
     }
 
     // ---- The sidebar: the sections in their groups (wide windows, Sidebar layout) ----
+    WheelScroll { flick: categoryRail }
     Flickable {
         id: categoryRail
         visible: !page.onePage
         x: Theme.contentPadding
         y: Theme.contentPadding
         width: 232
-        height: parent.height - Theme.contentPadding * 2 - quitFooter.height - 9
+        height: parent.height - Theme.contentPadding * 2
         contentHeight: railCol.height
         interactive: contentHeight > height
         boundsBehavior: Flickable.StopAtBounds
@@ -629,7 +644,7 @@ Item {
                             readonly property bool isHovered: railCol.hoveredCategoryId === modelData.id && navMouse.containsMouse
                             readonly property var status: page.statusOf(modelData.id)
                             readonly property bool needs: status.kind === "need"
-                            readonly property color fg: selected && !Theme.fluent
+                            readonly property color fg: selected && !Theme.fluent && !Theme.glass
                                 ? (Theme.graphite ? Theme.surface : Theme.secondaryContainerContent)
                                 : Theme.surfaceContent
                             width: railGroup.width
@@ -640,8 +655,22 @@ Item {
                             color: Theme.fluent
                                 ? (navMouse.pressed ? Theme.subtleFillTertiary : (selected || isHovered ? Theme.subtleFillSecondary : "transparent"))
                                 : selected
-                                ? (Theme.graphite ? Theme.surfaceContent : Theme.secondaryContainer)
-                                : (isHovered ? Qt.rgba(Theme.surfaceContent.r, Theme.surfaceContent.g, Theme.surfaceContent.b, Theme.dark ? 0.06 : 0.04) : "transparent")
+                                ? (Theme.graphite ? Theme.surfaceContent
+                                    : (Theme.glass
+                                        ? Qt.tint(Qt.rgba(1, 1, 1, Theme.dark ? 0.14 : 0.72), Qt.rgba(Theme.primary.r, Theme.primary.g, Theme.primary.b, Theme.dark ? 0.24 : 0.14))
+                                        : Theme.secondaryContainer))
+                                : (isHovered
+                                    ? (Theme.glass ? Qt.rgba(1, 1, 1, Theme.dark ? 0.08 : 0.36)
+                                        : Qt.rgba(Theme.surfaceContent.r, Theme.surfaceContent.g, Theme.surfaceContent.b, Theme.dark ? 0.06 : 0.04))
+                                    : "transparent")
+
+                            GlassRim {
+                                visible: Theme.glass && navItem.selected && width > 0 && height > 0
+                                radius: navItem.radius
+                                elevated: false
+                                strength: navItem.isHovered ? 1.25 : 1.0
+                                Behavior on strength { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.fadeFast; easing.type: Easing.OutCubic } }
+                            }
 
                             // Fluent: the accent pill of the selected item, as in WinUI's NavigationView.
                             Rectangle {
@@ -757,44 +786,10 @@ Item {
         }
     }
 
-    // ---- Quit, pinned at the foot of the sidebar (#814) ----
-    // The sections scroll above it; it's an action, not a section.
-    Rectangle {
-        visible: !page.onePage
-        x: categoryRail.x
-        y: quitFooter.y - 5
-        width: categoryRail.width
-        height: 1
-        color: Theme.outlineVariant
-    }
-    Rectangle {
-        // On Hive and Glass the sidebar's footer sits on an opaque surface,
-        // not on the comb or the wallpaper.
-        visible: !page.onePage && (Theme.hive || Theme.glass)
-        x: quitFooter.x
-        y: quitFooter.y
-        width: quitFooter.width
-        height: quitFooter.height
-        radius: quitFooter.radius
-        color: Theme.surface
-    }
-    QuitRow {
-        id: quitFooter
-        visible: !page.onePage
-        x: categoryRail.x
-        y: parent.height - Theme.contentPadding - height
-        width: categoryRail.width
-    }
-
-    // Search and the settings:quit link find Quit NectarLink: focused and
-    // flashed, never quit.
+    // Search and the settings:quit link find Quit NectarLink in General:
+    // scrolled into view, focused and flashed, never quit.
     function focusQuit() {
-        if (!page.onePage) {
-            quitFooter.flash()
-        } else {
-            contentFlickable.contentY = Math.max(0, contentFlickable.contentHeight - contentFlickable.height)
-            quitFooterOnePage.flash()
-        }
+        showSection("general", quitFooter)
     }
 
     Rectangle {
@@ -900,9 +895,10 @@ Item {
                     width: parent.width - (foldAllButton.visible && !searchRow.stacked ? foldAllButton.width + 8 : 0)
                     height: 40
                     radius: Theme.graphite ? Theme.radiusSm : height / 2
-                    color: Theme.graphite ? "transparent" : Theme.surfaceContainerHighest
+                    color: Theme.graphite ? "transparent"
+                        : (Theme.glass ? (Theme.dark ? Qt.rgba(0, 0, 0, 0.28) : Qt.rgba(1, 1, 1, 0.50)) : Theme.surfaceContainerHighest)
                     border.width: searchInput.activeFocus ? 2 : 1
-                    border.color: searchInput.activeFocus ? Theme.primary : Theme.outlineVariant
+                    border.color: searchInput.activeFocus ? Theme.primary : (Theme.glass ? Theme.cardBorder : Theme.outlineVariant)
                     StrokeIcon {
                         id: searchIconSettings
                         anchors.left: parent.left
@@ -920,6 +916,7 @@ Item {
                         anchors.rightMargin: 14
                         anchors.verticalCenter: parent.verticalCenter
                         font.family: Theme.fontUi
+                        font.variableAxes: Theme.fieldAxes
                         font.pixelSize: Theme.textPx(14)
                         renderType: Theme.textRenderType
                         color: Theme.surfaceContent
@@ -1240,9 +1237,11 @@ Item {
                                 width: 200
                                 height: 32
                                 radius: Theme.radiusSm
-                                color: Theme.surfaceContainerHighest
+                                color: Theme.glass
+                                    ? (Theme.dark ? Qt.rgba(0, 0, 0, 0.28) : Qt.rgba(1, 1, 1, 0.50))
+                                    : Theme.surfaceContainerHighest
                                 border.width: ownNameInput.activeFocus ? 2 : 1
-                                border.color: ownNameInput.activeFocus ? Theme.primary : Theme.outlineVariant
+                                border.color: ownNameInput.activeFocus ? Theme.primary : (Theme.glass ? Theme.cardBorder : Theme.outlineVariant)
                                 TextInput {
                                     id: ownNameInput
                                     anchors.fill: parent
@@ -1253,6 +1252,7 @@ Item {
                                     selectionColor: Theme.primaryContainer
                                     selectedTextColor: Theme.primaryContainerContent
                                     font.family: Theme.fontUi
+                                    font.variableAxes: Theme.fieldAxes
                                     font.pixelSize: Theme.textPx(12)
                                     renderType: Theme.textRenderType
                                     clip: true
@@ -1353,19 +1353,10 @@ Item {
                     onOpenPermissions: page.showSection("permissions")
                 }
 
+                // What this PC's media does during a call (#1090).
                 Card {
                     width: parent.width
-                    ListRow {
-                        width: parent.width
-                        iconPath: StrokeIcons.pause
-                        title: qsTr("Pause media during calls")
-                        description: qsTr("Auto-pause PC media when phone rings.")
-                        Toggle {
-                            label: qsTr("Pause media during calls")
-                            checked: Preferences.pauseMediaOnCall
-                            onToggled: (on) => Preferences.pauseMediaOnCall = on
-                        }
-                    }
+                    CallMediaRows { width: parent.width }
                 }
 
                 // Calls through this PC (call.audio): what a phone call uses here.
@@ -1557,6 +1548,19 @@ Item {
                                 onToggled: (on) => Preferences.holdWhenLocked = on
                             }
                         }
+                        Divider { width: parent.width }
+                        // #1102: Windows' own notification sound, or none.
+                        ListRow {
+                            width: parent.width
+                            iconPath: StrokeIcons.speaker
+                            title: qsTr("Notification sound")
+                            description: qsTr("Play a sound when a notification pops up. Calls still ring.")
+                            Toggle {
+                                label: qsTr("Notification sound")
+                                checked: Preferences.notificationSound
+                                onToggled: (on) => Preferences.notificationSound = on
+                            }
+                        }
                         // Each phone owns this switch (#862); the PC shows it.
                         Repeater {
                             model: page.sectionShown("notifications") ? DeviceList : null
@@ -1622,6 +1626,23 @@ Item {
                                 label: qsTr("Follow phone Do not disturb")
                                 checked: Preferences.syncDnd
                                 onToggled: (on) => Preferences.syncDnd = on
+                            }
+                        }
+                        // What the rail's Notifications badge counts (#1104).
+                        Divider { width: parent.width }
+                        ListRow {
+                            width: parent.width
+                            iconPath: StrokeIcons.bell
+                            title: qsTr("Badge counts")
+                            newKey: "badge-counts"
+                            description: qsTr("The number on Notifications in the sidebar. Opening Notifications, or a notification, counts as looking.")
+                            Segmented {
+                                options: [
+                                    { value: "new", label: qsTr("New since you looked") },
+                                    { value: "all", label: qsTr("Everything on the phone") }
+                                ]
+                                value: Preferences.notificationBadgeAll ? "all" : "new"
+                                onPicked: (val) => Preferences.notificationBadgeAll = val === "all"
                             }
                         }
                         Divider { width: parent.width; visible: Qt.platform.os === "windows" }
@@ -2843,6 +2864,49 @@ Item {
                                 onPicked: (v) => Preferences.mediaPlayerOrder = v
                             }
                         }
+                        Divider { width: parent.width }
+                        // Default controls shown in Now playing (#1106).
+                        ListRow {
+                            width: parent.width
+                            iconPath: StrokeIcons.music
+                            title: qsTr("Now playing layout")
+                            description: qsTr("Which controls Now playing opens with on Home and in the tray flyout.")
+                            Segmented {
+                                options: [
+                                    { value: "compact", label: qsTr("Compact") },
+                                    { value: "controls", label: qsTr("Controls") },
+                                    { value: "full", label: qsTr("Full") }
+                                ]
+                                value: ["controls", "full"].indexOf(Preferences.mediaLayout) >= 0 ? Preferences.mediaLayout : "compact"
+                                onPicked: (v) => Preferences.mediaLayout = v
+                            }
+                        }
+                        Divider { width: parent.width }
+                        // Active player position in the all-players list (#1109).
+                        ListRow {
+                            width: parent.width
+                            iconPath: StrokeIcons.listBullets
+                            title: qsTr("Active player at bottom")
+                            description: qsTr("In the all-players list, put the active player below the other players so its buttons sit closer to a bottom taskbar.")
+                            Toggle {
+                                label: qsTr("Active player at bottom")
+                                checked: Preferences.mediaActiveAtBottom
+                                onToggled: (on) => Preferences.mediaActiveAtBottom = on
+                            }
+                        }
+                        Divider { width: parent.width }
+                        // Optional Open app button in Now playing's header (#1105).
+                        ListRow {
+                            width: parent.width
+                            iconPath: StrokeIcons.openExternal
+                            title: qsTr("Show Open app button")
+                            description: qsTr("Keep the open-app button in Now playing's header. Clicking the cover or title still opens the app.")
+                            Toggle {
+                                label: qsTr("Show Open app button")
+                                checked: Preferences.mediaShowOpenApp
+                                onToggled: (on) => Preferences.mediaShowOpenApp = on
+                            }
+                        }
                         // What's playing as the Discord status (#925), with its own divider.
                         DiscordPresenceRow { width: parent.width }
                         Divider { width: parent.width }
@@ -3096,6 +3160,7 @@ Item {
                                     selectionColor: Theme.primaryContainer
                                     selectedTextColor: Theme.primaryContainerContent
                                     font.family: Theme.fontUi
+                                    font.variableAxes: Theme.fieldAxes
                                     font.pixelSize: Theme.textPx(12)
                                     renderType: Theme.textRenderType
                                     echoMode: TextInput.Password
@@ -3717,15 +3782,25 @@ Item {
                                 description: Qt.platform.os === "windows"
                                     ? qsTr("Tint window with desktop wallpaper.")
                                     : qsTr("Only on Windows 11.")
-                                opacity: Qt.platform.os === "windows" ? 1.0 : 0.5
+                                readonly property bool blockedByAmoled: Theme.amoled && !Theme.glass
+                                opacity: Qt.platform.os === "windows" && !blockedByAmoled ? 1.0 : 0.5
                                 Toggle {
                                     label: qsTr("Mica backdrop")
-                                    enabled: Qt.platform.os === "windows"
-                                    checked: Preferences.backdrop
+                                    enabled: Qt.platform.os === "windows" && !micaRow.blockedByAmoled
+                                    checked: Preferences.backdrop && !micaRow.blockedByAmoled
                                     onToggled: (on) => Preferences.backdrop = on
                                 }
                             }
                         }
+                    }
+                }
+
+                // The phone on Home: the theme's look, the phone's own
+                // wallpaper, or a picture from this PC.
+                Card {
+                    width: parent.width
+                    PhonePictureRow {
+                        width: parent.width
                     }
                 }
 
@@ -3976,6 +4051,7 @@ Item {
 
                             MediaTrayRows {
                                 width: parent.width
+                                picker: trayActionSheet
                             }
                         }
                     }
@@ -4230,6 +4306,19 @@ Item {
                         }
                     }
                 }
+
+                // Quit NectarLink lives at the foot of General rather than
+                // pinned under the sidebar categories, so scrolling or
+                // clicking near the bottom of the rail cannot quit by mistake.
+                Card {
+                    id: quitCard
+                    width: parent.width
+                    padding: 8
+                    QuitRow {
+                        id: quitFooter
+                        width: parent.width
+                    }
+                }
             }
 
             // ================================================================
@@ -4298,6 +4387,7 @@ Item {
                                             verticalAlignment: TextInput.AlignVCenter
                                             horizontalAlignment: TextInput.AlignHCenter
                                             font.family: Theme.fontUi
+                                            font.variableAxes: Theme.fieldAxes
                                             font.pixelSize: Theme.textPx(12)
                                             renderType: Theme.textRenderType
                                             color: Theme.surfaceContent
@@ -4374,6 +4464,7 @@ Item {
                                             verticalAlignment: TextInput.AlignVCenter
                                             horizontalAlignment: TextInput.AlignHCenter
                                             font.family: Theme.fontUi
+                                            font.variableAxes: Theme.fieldAxes
                                             font.pixelSize: Theme.textPx(12)
                                             renderType: Theme.textRenderType
                                             color: Theme.surfaceContent
@@ -4446,6 +4537,7 @@ Item {
                                             verticalAlignment: TextInput.AlignVCenter
                                             horizontalAlignment: TextInput.AlignHCenter
                                             font.family: Theme.fontUi
+                                            font.variableAxes: Theme.fieldAxes
                                             font.pixelSize: Theme.textPx(12)
                                             renderType: Theme.textRenderType
                                             color: Theme.surfaceContent
@@ -4522,6 +4614,7 @@ Item {
                                             verticalAlignment: TextInput.AlignVCenter
                                             horizontalAlignment: TextInput.AlignHCenter
                                             font.family: Theme.fontUi
+                                            font.variableAxes: Theme.fieldAxes
                                             font.pixelSize: Theme.textPx(12)
                                             renderType: Theme.textRenderType
                                             color: Theme.surfaceContent
@@ -4590,6 +4683,7 @@ Item {
                                         verticalAlignment: TextInput.AlignVCenter
                                         horizontalAlignment: TextInput.AlignHCenter
                                         font.family: Theme.fontUi
+                                        font.variableAxes: Theme.fieldAxes
                                         font.pixelSize: Theme.textPx(12)
                                         renderType: Theme.textRenderType
                                         color: Theme.surfaceContent
@@ -5563,20 +5657,6 @@ Item {
                     }
                 }
             }
-
-            // Quit NectarLink after the last section on one page, where there's
-            // no sidebar to pin it to (#814).
-            Column {
-                visible: page.onePage
-                width: parent.width
-                topPadding: 16
-                spacing: 8
-                Divider { width: parent.width }
-                QuitRow {
-                    id: quitFooterOnePage
-                    width: parent.width
-                }
-            }
         }
     }
 
@@ -5663,162 +5743,9 @@ Item {
     // Lock, unlock and wake: unlocking this PC with the phone, and its setup (#36).
     Component {
         id: lockExtra
-        Column {
-            id: deviceCard
-            readonly property string deviceId: parent ? parent.deviceId : ""
-            readonly property string deviceName: parent ? parent.deviceName : ""
-            readonly property string role: parent ? parent.role : ""
-            readonly property bool online: parent ? parent.online : false
-            readonly property var toggles: AppController.capsRevision >= 0 && AppController.togglesRevision >= 0
-                                           ? AppController.deviceToggles(deviceId) : []
-            // What the phone hasn't allowed yet, from the matrix.
-            readonly property var block: settingsLogic.blocker(deviceId, deviceName, "device.unlock")
-            readonly property bool blocked: block !== null && block.blocked && block.kind !== "update"
-            visible: unlockRow.visible
-            width: parent ? parent.width : 0
-            Divider { width: parent.width }
-            // The core offers this for phones with compatible biometric keys.
-            ListRow {
-                id: unlockRow
-                readonly property var item: deviceCard.toggles.find(t => t.name === "unlock")
-                // Windows loads the sign-in part only from Program Files (#783).
-                readonly property bool needsProgramFiles: Qt.platform.os === "windows" && AppController.unlockNeedsProgramFiles()
-                width: parent.width
-                visible: (Qt.platform.os === "windows" || Qt.platform.os === "linux") && item !== undefined
-                iconPath: StrokeIcons.lock
-                title: qsTr("Unlock this PC with the phone")
-                newKey: "unlock-pc"
-                dimmed: deviceCard.blocked
-                reason: !deviceCard.blocked ? ""
-                    : settingsLogic.wasAsked(deviceCard.deviceId, deviceCard.block.ask) ? qsTr("Sent. Finish on %1.").arg(deviceCard.deviceName)
-                    : deviceCard.block.text
-                description: needsProgramFiles ? qsTr("Needs NectarLink in its default folder, Program Files. Reinstall it there to use this; your settings and pairings stay.")
-                                               : page.unlockDescription
-                Row {
-                    spacing: 8
-                    Button {
-                        readonly property string what: deviceCard.block ? deviceCard.block.ask : ""
-                        visible: deviceCard.blocked && what.length > 0 && deviceCard.online
-                                 && Boolean(settingsLogic.permissionsOf(deviceCard.deviceId).canAsk)
-                                 && !settingsLogic.wasAsked(deviceCard.deviceId, what)
-                        anchors.verticalCenter: parent.verticalCenter
-                        variant: "text"
-                        size: "sm"
-                        text: settingsLogic.askLabel(deviceCard.role)
-                        onClicked: settingsLogic.ask(deviceCard.deviceId, what)
-                    }
-                    Toggle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        label: qsTr("Unlock this PC with the phone")
-                        Accessible.description: unlockRow.reason
-                        // Still turns off if it was on.
-                        enabled: (!unlockRow.needsProgramFiles && !deviceCard.blocked) || checked
-                        checked: unlockRow.item !== undefined && unlockRow.item.on
-                        onToggled: (on) => AppController.setDeviceToggle(deviceCard.deviceId, "unlock", on)
-                    }
-                }
-            }
-            // Unlock with phone (#36): set up with the Windows password once the switch is on.
-            Column {
-                id: unlockSetup
-                readonly property bool switchOn: deviceCard.toggles.some(t => t.name === "unlock" && t.on)
-                property bool done: switchOn && AppController.togglesRevision >= 0 && AppController.unlockSetUp(deviceCard.deviceId)
-                property bool busy: false
-                property string message: ""
-                visible: Qt.platform.os === "windows" && switchOn
-                width: parent.width
-                // Lined up with the row's text above (icon 20 + 14).
-                leftPadding: 34
-                bottomPadding: 8
-                spacing: 8
-                Connections {
-                    target: AppController
-                    function onUnlockResult(device, result) {
-                        if (device !== deviceCard.deviceId)
-                            return
-                        unlockSetup.busy = false
-                        unlockPassword.text = ""
-                        const messages = {
-                            done: qsTr("Done. On the lock screen, pick Unlock with phone, then confirm on the phone."),
-                            wrong_password: qsTr("That isn't this account's Windows password."),
-                            declined: qsTr("Not confirmed on the phone."),
-                            phone_away: qsTr("The phone isn't connected on this network."),
-                            phone_cant: qsTr("Turn on Unlock this PC with your fingerprint for this PC on the phone too."),
-                            no_biometric: qsTr("The phone can't do this: it needs Android 11 or later and a fingerprint that Android counts as strong."),
-                            failed: qsTr("Couldn't set it up. Try again."),
-                            registered: "",
-                            register_failed: qsTr("Windows didn't allow it. Turn it off and on to try again."),
-                            needs_program_files: qsTr("Windows only loads this from NectarLink in Program Files. Reinstall it in its default folder, then turn this off and on.")
-                        }
-                        unlockSetup.message = messages[result] !== undefined ? messages[result] : ""
-                        unlockSetup.done = AppController.unlockSetUp(deviceCard.deviceId)
-                    }
-                }
-                Txt {
-                    width: parent.width - unlockSetup.leftPadding
-                    wrapMode: Text.WordWrap
-                    role: "bodySmall"
-                    muted: true
-                    text: unlockSetup.done
-                        ? qsTr("Set up for this Windows account. Type the password again here if you change it.")
-                        : qsTr("Type this account's Windows password once. It's kept locked with a key only the phone has, and the phone asks for your fingerprint every time.")
-                }
-                Row {
-                    spacing: 8
-                    Rectangle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 220
-                        height: 32
-                        radius: Theme.radiusSm
-                        color: Theme.surfaceContainerHighest
-                        border.width: unlockPassword.activeFocus ? 2 : 1
-                        border.color: unlockPassword.activeFocus ? Theme.primary : Theme.outlineVariant
-                        TextInput {
-                            id: unlockPassword
-                            anchors.fill: parent
-                            anchors.leftMargin: 8
-                            anchors.rightMargin: 8
-                            verticalAlignment: TextInput.AlignVCenter
-                            color: Theme.surfaceContent
-                            selectionColor: Theme.primaryContainer
-                            selectedTextColor: Theme.primaryContainerContent
-                            font.family: Theme.fontUi
-                            font.pixelSize: Theme.textPx(12)
-                            renderType: Theme.textRenderType
-                            echoMode: TextInput.Password
-                            passwordCharacter: "\u2022"
-                            enabled: !unlockSetup.busy
-                            Accessible.name: qsTr("Windows password")
-                            onAccepted: unlockSetUpButton.clicked()
-                            Txt {
-                                anchors.verticalCenter: parent.verticalCenter
-                                visible: Theme.hintShown(unlockPassword) && !unlockPassword.activeFocus
-                                role: "bodySmall"
-                                muted: true
-                                text: qsTr("Windows password")
-                            }
-                        }
-                    }
-                    Button {
-                        id: unlockSetUpButton
-                        size: "sm"
-                        text: unlockSetup.busy ? qsTr("Confirm on the phone…") : (unlockSetup.done ? qsTr("Update") : qsTr("Set up"))
-                        enabled: !unlockSetup.busy && unlockPassword.text.length > 0
-                        onClicked: {
-                            unlockSetup.busy = true
-                            unlockSetup.message = ""
-                            AppController.setUpUnlock(deviceCard.deviceId, unlockPassword.text)
-                        }
-                    }
-                }
-                Txt {
-                    visible: unlockSetup.message.length > 0
-                    width: parent.width - unlockSetup.leftPadding
-                    wrapMode: Text.WordWrap
-                    role: "bodySmall"
-                    text: unlockSetup.message
-                }
-            }
+        UnlockExtra {
+            logic: settingsLogic
+            unlockDescription: page.unlockDescription
         }
     }
 
@@ -5993,6 +5920,7 @@ Item {
                     anchors.margins: 10
                     color: Theme.surfaceContent
                     font.family: Theme.fontUi
+                    font.variableAxes: Theme.fieldAxes
                     font.pixelSize: Theme.textPx(14)
                     renderType: Theme.textRenderType
                     selectByMouse: true
@@ -6347,6 +6275,7 @@ Item {
                     anchors.rightMargin: 14
                     anchors.verticalCenter: parent.verticalCenter
                     font.family: Theme.fontUi
+                    font.variableAxes: Theme.fieldAxes
                     font.pixelSize: Theme.textPx(14)
                     renderType: Theme.textRenderType
                     color: Theme.surfaceContent
@@ -6421,7 +6350,8 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             role: "body"
                             font.family: fontItem.modelData
-                            font.variableAxes: Theme.variableFont(fontItem.modelData) ? { "wght": weight } : {}
+                            // Each family upright, as it will be drawn once picked.
+                            font.variableAxes: Theme.uprightAxes(weight)
                             text: fontItem.modelData
                         }
                         HoverHandler { id: fontHover; cursorShape: Qt.PointingHandCursor }
@@ -6499,6 +6429,7 @@ Item {
                         anchors.rightMargin: 14
                         verticalAlignment: TextInput.AlignVCenter
                         font.family: Theme.fontUi
+                        font.variableAxes: Theme.fieldAxes
                         font.pixelSize: Theme.textPx(14)
                         renderType: Theme.textRenderType
                         color: Theme.surfaceContent

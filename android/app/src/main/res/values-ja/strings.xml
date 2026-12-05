@@ -437,6 +437,8 @@
     <string name="remote_air_hold">長押しして %1$s を操作</string>
     <string name="remote_air_active">%1$s 上を移動中 · スマートフォンを傾けるかタップしてクリック</string>
     <string name="remote_air_hint">パッドを押したままスマートフォンを傾けてポインターを動かします · パッドをタップしてクリックします · 2 本の指でドラッグしてスクロールします</string>
+    <string name="remote_air_keep_aiming">操作をオンに保つ</string>
+    <string name="remote_air_keep_aiming_hint">パッドを押し続けずにポインタを動かす</string>
     <string name="gamepad_open">ゲームパッド</string>
     <string name="gamepad_title">%1$s 用ゲームパッド</string>
     <string name="gamepad_close">閉じる</string>
@@ -484,6 +486,8 @@
     <string name="pc_mirror_connecting">%1$sに接続中…</string>
     <string name="pc_mirror_capture_failed">画面共有に失敗しました。PCのロックを解除し、共有権限を確認してもう一度お試しください。</string>
     <string name="pc_mirror_source_unavailable">この共有元は利用できません。共有する対象を選び直してください。</string>
+    <string name="pc_mirror_secure_screen">PCでWindowsの許可確認が表示されています。PC側で応答すると操作が戻ります。</string>
+    <string name="pc_mirror_pc_locked">PCがロックされています。PC側でロックを解除すると操作が戻ります。</string>
     <string name="pc_mirror_fullscreen">全画面表示</string>
     <string name="pc_mirror_zoom">ズーム</string>
     <string name="pc_mirror_exit_fullscreen">全画面表示を終了</string>
@@ -1668,9 +1672,11 @@
     <string name="report_peer_offline">%1$s が接続されていないため、ペア設定時に共有された情報だけが含まれます。</string>
     <string name="report_peer_old">%1$s の情報を追加するにはアップデートが必要です。</string>
     <string name="channel_report_replies">レポートへの返信</string>
-    <string name="channel_pc_battery">PCのバッテリー</string>
+    <string name="channel_pc_battery">デバイスのバッテリー</string>
     <string name="pc_battery_low_title">%1$sのバッテリー残量が少なくなっています</string>
     <string name="pc_battery_low_text">残り %1$d%%。早めに充電してください。</string>
+    <string name="device_battery_full_title">%1$sはフル充電です</string>
+    <string name="device_battery_full_text">取り外しても構いません。</string>
     <string name="report_reply_title">レポートに返信があります</string>
     <string name="report_closed_title">レポートがクローズされました</string>
     <string name="crash_card_sent">ありがとうございます。クラッシュレポートを送信しました</string>

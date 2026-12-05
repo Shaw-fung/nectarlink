@@ -14,6 +14,9 @@ pub mod ffi {
         #[allow(dead_code)]
         fn create_qt_app() -> UniquePtr<QGuiApplication>;
 
+        #[cfg(target_os = "linux")]
+        fn register_qt_main_thread();
+
         /// The latest picture of a video stream (32-bit BGRX rows), for
         /// `VideoView`s showing it. Any thread.
         fn video_frame(stream: &str, width: u32, height: u32, bgrx: &[u8]);
@@ -72,6 +75,8 @@ pub mod ffi {
         /// (a locale name such as "zh_CN"), sorted for it, without symbol
         /// and icon fonts or the app's own mono and serif (#733).
         fn ui_font_families(language: &str) -> Vec<String>;
+        /// Whether a font family of that name is installed (#733).
+        fn font_family_installed(family: &str) -> bool;
         /// Clears Qt pixmap caches and trims the process working set.
         fn trim_memory_caches();
         /// Records the active QML engine so `trim_memory_caches` can run GC and
@@ -104,6 +109,11 @@ pub mod ffi {
         /// Re-encodes an image as a JPEG of at most `max_side` pixels a side
         /// at `quality` (0 to 100); empty when Qt can't read or write it.
         fn shrink_image_jpeg(bytes: &[u8], max_side: i32, quality: i32) -> Vec<u8>;
+
+        /// Re-encodes an image as a `width` × `height` JPEG at `quality`,
+        /// scaled to cover that frame with its middle kept (the phone
+        /// picture's custom image); empty when Qt can't read or write it.
+        fn cover_image_jpeg(bytes: &[u8], width: i32, height: i32, quality: i32) -> Vec<u8>;
 
         /// The image formats Qt can read here, as lowercase file extensions.
         /// Run after the `QGuiApplication` exists.

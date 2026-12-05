@@ -135,6 +135,7 @@ Item {
                         anchors.fill: parent
                         verticalAlignment: TextInput.AlignVCenter
                         font.family: Theme.fontUi
+                        font.variableAxes: Theme.fieldAxes
                         font.pixelSize: Theme.textPx(15)
                         renderType: Theme.textRenderType
                         color: Theme.surfaceContent
@@ -237,6 +238,7 @@ Item {
                 width: parent.width
                 height: palette.items.length > 0 ? Math.min(resultsList.contentHeight + 12, 360) : 72
 
+                WheelScroll { flick: resultsList }
                 ListView {
                     id: resultsList
                     anchors.fill: parent

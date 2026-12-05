@@ -837,6 +837,15 @@ pub enum Event {
     PcMirrorCaptureFailed {
         id: String,
     },
+    /// Windows shows its secure desktop on the PC whose screen this phone
+    /// views (`on`): a UAC prompt or Ctrl+Alt+Del, or with `locked` the lock
+    /// screen. Its picture holds and input waits until it's answered on the
+    /// PC. `on: false` when the PC's own desktop is back (#1110).
+    PcMirrorSecureScreen {
+        id: String,
+        on: bool,
+        locked: bool,
+    },
     /// The persistent outgoing send queue changed.
     QueueChanged,
     /// Pending outgoing queue items were dropped because the peer was unpaired.
@@ -1660,6 +1669,29 @@ pub struct SmsPart {
     pub id: String,
     pub mime: String,
     pub size: u64,
+}
+
+/// This phone's home-screen wallpaper for a PC's Home
+/// (docs/protocol/wallpaper.md): a small JPEG, or none and why.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PhoneWallpaper {
+    /// At the screen's shape, within 360 by 780 pixels, and 80 KiB at most
+    /// (a bigger one isn't sent).
+    pub jpeg: Option<Vec<u8>>,
+    /// Without a picture: `"live"` (a live wallpaper), `"access"` (needs All
+    /// files access, or the photos permission before Android 13), `"store"`
+    /// (this build can't read it) or `"none"`. Empty with a picture.
+    pub why: String,
+}
+
+// The picture's bytes stay out of logs: only whether there is one and its size.
+impl std::fmt::Debug for PhoneWallpaper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneWallpaper")
+            .field("jpeg_len", &self.jpeg.as_ref().map(Vec::len))
+            .field("why", &self.why)
+            .finish()
+    }
 }
 
 /// An attachment's bytes.
@@ -2967,6 +2999,17 @@ impl Event {
             {
                 Event::PcMirrorCaptureFailed { id: device.to_string() }
             }
+            NodeEvent::MirrorNotice { device, session: core::MIRROR_SCREEN, code }
+                if code == core::MIRROR_NOTICE_PC_SECURE_SCREEN
+                    || code == core::MIRROR_NOTICE_PC_LOCKED
+                    || code == core::MIRROR_NOTICE_PC_DESKTOP_BACK =>
+            {
+                Event::PcMirrorSecureScreen {
+                    id: device.to_string(),
+                    on: code != core::MIRROR_NOTICE_PC_DESKTOP_BACK,
+                    locked: code == core::MIRROR_NOTICE_PC_LOCKED,
+                }
+            }
             NodeEvent::Webcam { device, on } => Event::Webcam { id: device.to_string(), on },
             NodeEvent::CameraCaptureRequested { .. }
             | NodeEvent::CameraCaptureReceived { .. }
@@ -2991,6 +3034,8 @@ impl Event {
             }
             // A PC's "moves away" rules: nothing for a phone.
             NodeEvent::PhoneWalked { .. } => return None,
+            // Another phone's wallpaper: only a PC shows one.
+            NodeEvent::Wallpaper { .. } => return None,
             NodeEvent::ProximityAsked { pc } => Event::ProximityAsked { id: pc.to_string() },
             NodeEvent::ReconnectChanged { device, on } => {
                 Event::ReconnectChanged { id: device.to_string(), on }
@@ -3405,6 +3450,10 @@ pub trait Platform: Send + Sync {
     /// `"ringer"`, `"flashlight"`, `"volume"`, `"brightness"`, `"wifi"`,
     /// `"bluetooth"`). False if the phone couldn't.
     fn set_phone_toggle(&self, id: String, value: PhoneToggleValue) -> bool;
+    /// A PC shows this phone's wallpaper on its Home: read the home-screen
+    /// wallpaper and shrink it to a JPEG (see [`PhoneWallpaper`]). Called off
+    /// the main thread.
+    fn phone_wallpaper(&self) -> PhoneWallpaper;
     /// Unlock the PC with this phone (ADR 0009), enrolling: ask the owner
     /// ("Let `pc_name` unlock with your fingerprint for `user_name`?"); after a
     /// strong biometric, encrypt `key` with a Keystore key for `pc` and `user`
@@ -4084,6 +4133,10 @@ impl core::Platform for PlatformAdapter {
             core::PhoneToggleValue::Mode(mode) => PhoneToggleValue::Mode { mode: mode.clone() },
         };
         if self.0.set_phone_toggle(id.to_owned(), value) { Ok(()) } else { Err("the phone couldn't".into()) }
+    }
+    fn phone_wallpaper(&self) -> core::Wallpaper {
+        let read = self.0.phone_wallpaper();
+        core::Wallpaper { jpeg: read.jpeg, why: read.why }
     }
     fn storage_list(&self, path: &str) -> Result<Vec<core::StorageEntry>, core::StorageError> {
         let items = self.0.storage_list(path.to_owned())?;
@@ -5852,6 +5905,14 @@ impl NectarlinkNode {
         self.run(async move { Ok(node.toggles_changed(toggles).await?) }).await
     }
 
+    /// This phone's home-screen wallpaper changed, or whether it can be read
+    /// (All files access came or went): the PCs that show it get it again,
+    /// read through `Platform::phone_wallpaper`.
+    pub async fn wallpaper_changed(&self) {
+        let node = self.node.clone();
+        self.run(async move { node.wallpaper_changed().await }).await;
+    }
+
     // ---- Continuity Camera ----
 
     /// Sends a captured photo or scanned document from this phone to a requesting PC.
@@ -7060,6 +7121,25 @@ mod tests {
             modified: 1_700_000_000,
         };
         assert_eq!(entry.kind, "file");
+    }
+
+    #[test]
+    fn the_pcs_secure_desktop_comes_and_goes_on_its_screen_only() {
+        let id = DeviceId([9u8; 32]);
+        let notice = |session, code: &str| {
+            Event::from_node(NodeEvent::MirrorNotice { device: id, session, code: code.into() })
+        };
+        let secure = |on, locked| Some(Event::PcMirrorSecureScreen { id: id.to_string(), on, locked });
+        assert_eq!(notice(core::MIRROR_SCREEN, core::MIRROR_NOTICE_PC_SECURE_SCREEN), secure(true, false));
+        assert_eq!(notice(core::MIRROR_SCREEN, core::MIRROR_NOTICE_PC_LOCKED), secure(true, true));
+        assert_eq!(notice(core::MIRROR_SCREEN, core::MIRROR_NOTICE_PC_DESKTOP_BACK), secure(false, false));
+        assert_eq!(
+            notice(core::MIRROR_SCREEN, core::MIRROR_NOTICE_PC_CAPTURE_FAILED),
+            Some(Event::PcMirrorCaptureFailed { id: id.to_string() })
+        );
+        // An app window's session, or a code this phone doesn't know, says nothing.
+        assert_eq!(notice(3, core::MIRROR_NOTICE_PC_SECURE_SCREEN), None);
+        assert_eq!(notice(core::MIRROR_SCREEN, "something_new"), None);
     }
 }
 

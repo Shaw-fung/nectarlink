@@ -428,6 +428,8 @@
     <string name="remote_air_hold">按住以对准 %1$s</string>
     <string name="remote_air_active">正在 %1$s 上移动 · 倾斜手机或点按以单击</string>
     <string name="remote_air_hint">按住触控区并倾斜手机以移动指针 · 点按触控区以单击 · 双指拖动即可滚动</string>
+    <string name="remote_air_keep_aiming">保持指向开启</string>
+    <string name="remote_air_keep_aiming_hint">无需按住触控区即可移动指针</string>
     <string name="gamepad_open">手柄</string>
     <string name="gamepad_title">%1$s 的手柄</string>
     <string name="gamepad_close">关闭</string>
@@ -475,6 +477,8 @@
     <string name="pc_mirror_connecting">正在连接到 %1$s…</string>
     <string name="pc_mirror_capture_failed">屏幕共享失败。请解锁电脑，检查共享权限后重试。</string>
     <string name="pc_mirror_source_unavailable">此共享来源不可用。请重新选择要共享的内容。</string>
+    <string name="pc_mirror_secure_screen">Windows 正在电脑上请求权限。在电脑上回应后即可恢复控制。</string>
+    <string name="pc_mirror_pc_locked">电脑已锁定。在电脑上解锁后即可恢复控制。</string>
     <string name="pc_mirror_fullscreen">全屏</string>
     <string name="pc_mirror_zoom">缩放</string>
     <string name="pc_mirror_exit_fullscreen">退出全屏</string>
@@ -1536,9 +1540,11 @@
     <string name="report_peer_offline">%1$s 未连接，因此只包含配对时它分享的信息。</string>
     <string name="report_peer_old">%1$s 需要更新才能添加它的信息。</string>
     <string name="channel_report_replies">你的报告收到的回复</string>
-    <string name="channel_pc_battery">电脑电量</string>
+    <string name="channel_pc_battery">设备电池</string>
     <string name="pc_battery_low_title">%1$s 的电量不足</string>
     <string name="pc_battery_low_text">剩余 %1$d%%，请尽快充电。</string>
+    <string name="device_battery_full_title">%1$s 已充满电</string>
+    <string name="device_battery_full_text">可以拔下充电器了。</string>
     <string name="report_reply_title">你的报告有新回复</string>
     <string name="report_closed_title">你的报告已关闭</string>
     <string name="crash_card_sent">谢谢，崩溃报告已发送</string>

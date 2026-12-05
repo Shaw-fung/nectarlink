@@ -449,6 +449,8 @@
     <string name="remote_air_hold">Mantén pulsado para apuntar a %1$s</string>
     <string name="remote_air_active">Moviendo el puntero en %1$s · inclina el teléfono o toca para hacer clic</string>
     <string name="remote_air_hint">Mantén pulsado el panel e inclina el teléfono para mover el puntero · Toca el panel para hacer clic · Arrastra dos dedos para desplazarte</string>
+    <string name="remote_air_keep_aiming">Seguir apuntando</string>
+    <string name="remote_air_keep_aiming_hint">Mueve el puntero sin mantener pulsado el panel</string>
     <string name="gamepad_open">Mando</string>
     <string name="gamepad_title">Mando para %1$s</string>
     <string name="gamepad_close">Cerrar</string>
@@ -496,6 +498,8 @@
     <string name="pc_mirror_connecting">Conectándose a %1$s…</string>
     <string name="pc_mirror_capture_failed">No se pudo compartir la pantalla. Desbloquea el PC, comprueba los permisos para compartir y vuelve a intentarlo.</string>
     <string name="pc_mirror_source_unavailable">Esta fuente no está disponible. Vuelve a elegir qué quieres compartir.</string>
+    <string name="pc_mirror_secure_screen">Windows está pidiendo permiso en el PC. Respóndelo allí y el control volverá.</string>
+    <string name="pc_mirror_pc_locked">El PC está bloqueado. Desbloquéalo allí y el control volverá.</string>
     <string name="pc_mirror_fullscreen">Pantalla completa</string>
     <string name="pc_mirror_zoom">Zoom</string>
     <string name="pc_mirror_exit_fullscreen">Salir de pantalla completa</string>
@@ -1688,9 +1692,11 @@
     <string name="report_peer_offline">%1$s no está conectado, así que solo se incluye lo que compartió al emparejarlo.</string>
     <string name="report_peer_old">%1$s necesita una actualización para añadir sus datos.</string>
     <string name="channel_report_replies">Respuestas a tus informes</string>
-    <string name="channel_pc_battery">Batería del PC</string>
+    <string name="channel_pc_battery">Batería del dispositivo</string>
     <string name="pc_battery_low_title">La batería de %1$s está baja</string>
     <string name="pc_battery_low_text">Queda %1$d%%. Cárgalo pronto.</string>
+    <string name="device_battery_full_title">%1$s está completamente cargado</string>
+    <string name="device_battery_full_text">Puedes desconectarlo.</string>
     <string name="report_reply_title">Hay una respuesta a tu informe</string>
     <string name="report_closed_title">Tu informe se cerró</string>
     <string name="crash_card_sent">Gracias, el informe de fallo se envió</string>

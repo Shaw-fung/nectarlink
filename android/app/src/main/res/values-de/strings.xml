@@ -442,6 +442,8 @@
     <string name="remote_air_hold">Halten, um auf %1$s zu zielen</string>
     <string name="remote_air_active">Bewegt sich auf %1$s · Gerät neigen oder zum Klicken tippen</string>
     <string name="remote_air_hint">Fläche halten und Gerät neigen, um den Zeiger zu bewegen · Zum Klicken tippen · Mit zwei Fingern ziehen zum Scrollen</string>
+    <string name="remote_air_keep_aiming">Weiter zielen</string>
+    <string name="remote_air_keep_aiming_hint">Zeiger bewegen, ohne das Feld zu halten</string>
     <string name="gamepad_open">Gamepad</string>
     <string name="gamepad_title">Gamepad für %1$s</string>
     <string name="gamepad_close">Schließen</string>
@@ -489,6 +491,8 @@
     <string name="pc_mirror_connecting">%1$s wird verbunden…</string>
     <string name="pc_mirror_capture_failed">Die Bildschirmfreigabe ist fehlgeschlagen. Entsperre den PC, prüfe die Freigabeberechtigungen und versuche es erneut.</string>
     <string name="pc_mirror_source_unavailable">Diese Quelle ist nicht verfügbar. Wähle erneut aus, was du teilen möchtest.</string>
+    <string name="pc_mirror_secure_screen">Windows fragt auf dem PC nach einer Berechtigung. Bestätige sie dort, dann kehrt die Steuerung zurück.</string>
+    <string name="pc_mirror_pc_locked">Der PC ist gesperrt. Entsperre ihn dort, dann kehrt die Steuerung zurück.</string>
     <string name="pc_mirror_fullscreen">Vollbild</string>
     <string name="pc_mirror_zoom">Zoom</string>
     <string name="pc_mirror_exit_fullscreen">Vollbild beenden</string>
@@ -1678,9 +1682,11 @@
     <string name="report_peer_offline">%1$s ist nicht verbunden, daher ist nur enthalten, was beim Koppeln geteilt wurde.</string>
     <string name="report_peer_old">%1$s braucht ein Update, um seine Angaben hinzuzufügen.</string>
     <string name="channel_report_replies">Antworten auf deine Berichte</string>
-    <string name="channel_pc_battery">PC-Akku</string>
+    <string name="channel_pc_battery">Geräteakku</string>
     <string name="pc_battery_low_title">Akku von %1$s ist fast leer</string>
     <string name="pc_battery_low_text">Noch %1$d%% verbleibend. Bitte bald laden.</string>
+    <string name="device_battery_full_title">%1$s ist vollständig geladen</string>
+    <string name="device_battery_full_text">Du kannst das Ladegerät trennen.</string>
     <string name="report_reply_title">Es gibt eine Antwort auf deinen Bericht</string>
     <string name="report_closed_title">Dein Bericht wurde geschlossen</string>
     <string name="crash_card_sent">Danke, der Absturzbericht ist gesendet</string>

@@ -1063,6 +1063,7 @@ Item {
             height: implicitHeight
             controller: arrange
             allowMotion: home.visible && page.visible && !page.resizing
+            scroller: homeFlick
 
             // The phone: its picture, name and connection.
             HomeCardFrame {
@@ -1172,6 +1173,9 @@ Item {
                                 animate: home.canAnimateHero
                                 deviceId: home.deviceId
                                 accent: home.accent
+                                // Settings › Appearance › Phone picture: the theme's
+                                // look (""), the phone's wallpaper, or a custom one.
+                                picture: PhonePicture.revision >= 0 ? PhonePicture.source(home.deviceId) : ""
                                 cellBars: home.cellBars
                                 cellType: home.cellType
                                 wifiBars: home.wifiBars
@@ -1324,7 +1328,9 @@ Item {
 
             // Quick settings on the phone: the phone's toggles and this PC's
             // (Phone as speaker, Play on phone, Phone sound on this PC) side by
-            // side, and Large opens Sound & display (ringer, volume, brightness).
+            // side at every size, and Large opens Sound & display (ringer,
+            // volume, brightness). Its button opens and closes Sound & display
+            // without changing the card's size (#1093).
             HomeCardFrame {
                 id: phoneControls
                 cardId: "phoneControls"
@@ -1332,15 +1338,20 @@ Item {
                 readonly property var chosen: arrange.itemsOf("phoneControls")
                 function shows(item) { return chosen.indexOf(item) >= 0 }
                 readonly property bool connected: home.online && state !== null
-                readonly property bool expanded: size === "l"
+                readonly property bool expanded: sections.soundShown
+                PhoneControlsSections {
+                    id: sections
+                    size: phoneControls.size
+                    connected: phoneControls.connected
+                }
                 headerActions: [
                     Button {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: phoneControls.connected
                         variant: "text"
                         size: "sm"
-                        text: phoneControls.size === "l" ? qsTr("Less") : qsTr("Sound & display")
-                        onClicked: arrange.setSize("phoneControls", phoneControls.size === "l" ? "m" : "l")
+                        text: sections.soundOpen ? qsTr("Less") : qsTr("Sound & display")
+                        onClicked: sections.toggleSound()
                     }
                 ]
                 property bool confirmWifiOff: false
@@ -1473,18 +1484,16 @@ Item {
                     }
 
                     // The toggles chosen, in the order chosen, all the same
-                    // size on one grid: the phone's while it's connected (the
-                    // ones it can't switch are left out), and this PC's from
-                    // Medium up. When they don't fit in one row they fold
+                    // size on one grid at every size: the phone's while it's
+                    // connected (the ones it can't switch are left out), and
+                    // this PC's. When they don't fit in one row they fold
                     // evenly (8 that fit 5 a row make two rows of 4).
                     QuickActionStrip {
                         id: toggleRow
                         width: parent.width
                         minTileWidth: Math.round(60 * Math.max(1, Theme.textScale))
-                        readonly property var toggles: phoneControls.chosen.filter(t => mediaHandoff.owns(t)
-                            ? phoneControls.size !== "s" && mediaHandoff.shows(t)
-                            : phoneControls.connected
-                              && ["dnd", "torch", "wifi", "bt", "loc", "hotspot"].indexOf(t) >= 0
+                        readonly property var toggles: sections.toggles(phoneControls.chosen, mediaHandoff,
+                            t => ["dnd", "torch", "wifi", "bt", "loc", "hotspot"].indexOf(t) >= 0
                               && (t !== "torch" || phoneControls.hasFlashlight)
                               && (t !== "loc" || phoneControls.hasLocation))
                         visible: toggles.length > 0
@@ -1509,7 +1518,7 @@ Item {
                     // notification, stays in sight.
                     Txt {
                         width: parent.width
-                        visible: phoneControls.size !== "s" && text.length > 0
+                        visible: text.length > 0
                         role: "bodySmall"
                         muted: true
                         wrapMode: Text.WordWrap
@@ -1523,7 +1532,7 @@ Item {
                         readonly property int level: MediaList.revision >= 0 ? MediaList.phoneSoundVolume() : 100
                         width: parent.width
                         spacing: 4
-                        visible: phoneControls.size !== "s" && phoneControls.shows("phoneSound")
+                        visible: sections.extrasShown && phoneControls.shows("phoneSound")
                                  && (MediaList.revision >= 0 ? MediaList.phoneSoundState(home.deviceId) : "off") === "playing"
 
                         Timer {
@@ -2677,6 +2686,7 @@ Item {
                     anchors.margins: 10
                     color: Theme.surfaceContent
                     font.family: Theme.fontUi
+                    font.variableAxes: Theme.fieldAxes
                     font.pixelSize: Theme.textPx(14)
                     renderType: Theme.textRenderType
                     selectByMouse: true
@@ -2765,6 +2775,7 @@ Item {
                     anchors.rightMargin: 16
                     anchors.verticalCenter: parent.verticalCenter
                     font.family: Theme.fontUi
+                    font.variableAxes: Theme.fieldAxes
                     font.pixelSize: Theme.textPx(14)
                     renderType: Theme.textRenderType
                     color: Theme.surfaceContent
@@ -2896,6 +2907,7 @@ Item {
                     anchors.rightMargin: 16
                     anchors.verticalCenter: parent.verticalCenter
                     font.family: Theme.fontUi
+                    font.variableAxes: Theme.fieldAxes
                     font.pixelSize: Theme.textPx(14)
                     renderType: Theme.textRenderType
                     color: Theme.surfaceContent
@@ -3780,18 +3792,19 @@ Item {
     }
     Shortcut {
         sequences: [StandardKey.Undo]
-        enabled: page.editing && !page.homeOverlayOpen
+        enabled: page.editing && !page.arrange.holding && !page.homeOverlayOpen
         onActivated: page.arrange.undo()
     }
     Shortcut {
         sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]
-        enabled: page.editing && !page.homeOverlayOpen
+        enabled: page.editing && !page.arrange.holding && !page.homeOverlayOpen
         onActivated: page.arrange.redo()
     }
-    // Esc leaves edit mode when nothing is picked up (a picked-up card takes Esc itself).
+    // Esc leaves edit mode when nothing is picked up, dragged or resized
+    // (a card in hand takes Esc itself, to go back).
     Shortcut {
         sequence: "Esc"
-        enabled: page.editing && page.arrange.picked.length === 0 && !page.homeOverlayOpen
+        enabled: page.editing && page.arrange.picked.length === 0 && !page.arrange.holding && !page.homeOverlayOpen
         onActivated: page.arrange.finishEditing()
     }
 
