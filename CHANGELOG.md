@@ -8,6 +8,13 @@ change things that need a step from you, and its notes say so.
 
 ### New
 
+- **Customize Screen controls and pin Deck actions on Android.** In **Control PC › Screen**, tap
+  the edit button to rearrange or hide built-in controls, pin Deck actions, and optionally hide the
+  touchpad, with separate per-PC layouts for normal and fullscreen views and a one-tap reset to
+  defaults. Desktop Deck tiles now migrate to stable IDs so pinned actions stay linked even if
+  tiles are added or removed. Thanks to [@vladikchi](https://github.com/vladikchi)
+  ([#1145](https://github.com/thtbee/nectarlink/pull/1145),
+  [#1144](https://github.com/thtbee/nectarlink/issues/1144)).
 - **Richer optical Glass theme.** Glass now separates the airy frosted sidebar and title bar from
   an elevated glass content sheet with crisp specular bevels, outer contact keylines and curved
   overhead reflections across cards, segmented pills, buttons, toggles, sidebar navigation,
@@ -548,6 +555,66 @@ change things that need a step from you, and its notes say so.
 
 ### Fixed
 
+- **Nix flake builds and runtime audio tools on recent `nixos-unstable`.** `flake.nix` now includes
+  `aws-lc` and `sqlite` for system-library builds and wraps the desktop app with `pulseaudio` in
+  `PATH` so `pactl` is available on PipeWire NixOS systems. Thanks to
+  [@Konakonai](https://github.com/Konakonai)
+  ([#1181](https://github.com/thtbee/nectarlink/pull/1181)).
+- **Lower Linux idle CPU and power draw from the virtual camera and Deck.** On Linux, the virtual
+  camera worker now pauses idle `v4l2loopback` placeholder writes when no app has the device open,
+  and Deck live-state refreshes only run when local media playback actually transitions instead of
+  on every metadata or position update. Thanks to [@Konakonai](https://github.com/Konakonai)
+  ([#1171](https://github.com/thtbee/nectarlink/pull/1171)).
+- **Opening Android's Accessibility settings from NectarLink now waits for Assist to be listed
+  first.** Re-enabling the hidden `InputService` component and launching Accessibility settings in
+  the same instant could race Android's `AccessibilityManager` reloading the service list (leaving
+  NectarLink missing on Samsung One UI and other ROMs). NectarLink now waits briefly for
+  `AccessibilityManager` to report the service as installed before opening Settings
+  ([#892](https://github.com/thtbee/nectarlink/issues/892)).
+- **Screen sharing and other Android prompts no longer leave a blank card in Recents.** Translucent
+  and standalone-task helper screens (`MirrorConsentActivity`, `MicStartActivity`,
+  `PcStartActivity`, `OpenWithPauseActivity`, `PairingCodeActivity`, `WidgetMenuActivity`,
+  `RingActivity` and `UnlockPromptActivity`) now exclude themselves from Recents when launched and
+  call `finishAndRemoveTask()` when closing as the root of their task. Thanks to
+  [@HenryTaoTao](https://github.com/HenryTaoTao) for reporting
+  ([#1170](https://github.com/thtbee/nectarlink/issues/1170)).
+- **Honor MagicOS App Twin cloned apps now appear in the PC's Apps list.** `dumpsys user` parsing
+  now recognizes Honor's App Twin user layout (`android.os.usertype.full.SECONDARY` with `parentId=0`
+  and `CLONED_PROFILE`) while continuing to exclude regular secondary and guest users
+  ([#896](https://github.com/thtbee/nectarlink/issues/896)).
+- **Tapping Send clipboard on Android no longer flashes or leaves a blank card in Recents.** Home
+  now reads and sends the clipboard directly without opening `SendActivity` in a new task, and
+  launches from the Quick Settings tile, notification, or widget now exclude the task from Recents
+  and call `finishAndRemoveTask()` when done. Thanks to
+  [@HenryTaoTao](https://github.com/HenryTaoTao) for reporting
+  ([#1146](https://github.com/thtbee/nectarlink/issues/1146)).
+- **Android URI checks strip user-id authority prefixes and never coerce blocked clipboard URIs.**
+  Authorities such as `0@sms` or `0@app.nectarlink.files` are now normalized before checking the
+  share, clipboard, and notification URI blocklists, and blocked clipboard URIs no longer fall back
+  to `coerceToText()`. Thanks to
+  [@UnnamedPeople-Chin](https://github.com/UnnamedPeople-Chin)
+  ([#1149](https://github.com/thtbee/nectarlink/pull/1149)).
+- **Home Now playing cards honor the Full layout setting.** Choosing **Full** under
+  **Settings › Appearance › Now playing layout** now opens the player expanded with its volume
+  bar on Home (both inside the phone card and in the standalone card), instead of resetting to
+  collapsed when a player appears. Thanks to
+  [@UnnamedPeople-Chin](https://github.com/UnnamedPeople-Chin)
+  ([#1151](https://github.com/thtbee/nectarlink/pull/1151)).
+- **Hardened Android native tombstone parser against corrupt protobuf lengths and symbol names.**
+  Malformed tombstones can no longer trigger an infinite loop in the varint length check or throw
+  uncaught integer-overflow and trailing-delimiter errors while demangling symbols. Thanks to
+  [@UnnamedPeople-Chin](https://github.com/UnnamedPeople-Chin)
+  ([#1150](https://github.com/thtbee/nectarlink/pull/1150)).
+- **Agent `devices.list` and `transfers.list` respect device allowlists and the Files toggle.**
+  Agents restricted to specific devices or devices with **Files** turned off no longer see other
+  paired devices or their file transfers through `devices.list` or `transfers.list`. Thanks to
+  [@UnnamedPeople-Chin](https://github.com/UnnamedPeople-Chin)
+  ([#1148](https://github.com/thtbee/nectarlink/pull/1148)).
+- **Phone wallpaper JPEGs enforce pixel bounds before saving.** Incoming `wallpaper.image`
+  payloads now verify their JPEG frame dimensions stay within `wallpaper::MAX_SIDE` (780 px) in
+  addition to the byte size cap, matching photo thumbnails and notification pictures. Thanks to
+  [@UnnamedPeople-Chin](https://github.com/UnnamedPeople-Chin)
+  ([#1147](https://github.com/thtbee/nectarlink/pull/1147)).
 - **Dragging a photo out of Photos no longer crashes on the first try.** Starting an external file
   drag now unwinds the tile's pointer handler first, guards against re-entrant drags, and decodes
   only a small drag thumbnail instead of loading the full camera photo on the UI thread
