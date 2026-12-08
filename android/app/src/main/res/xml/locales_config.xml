@@ -19,4 +19,6 @@
     <locale android:name="pl" />
     <locale android:name="uk" />
     <locale android:name="id" />
+    <locale android:name="ko" />
+    <locale android:name="ar" />
 </locale-config>

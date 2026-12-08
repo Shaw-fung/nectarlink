@@ -47,7 +47,9 @@ import java.security.MessageDigest
  * Updates from GitHub releases: checks the channel's signed feed (a small JSON
  * file per channel, see the PC app's `feed.rs`), and installs a newer signed APK
  * after checking it against the SHA-256 the feed lists. A feed only counts once
- * its signatures hold against the keys built into the app.
+ * its signatures hold against the keys built into the app. It also says when it
+ * was signed (`seq`, `signed_at`): a feed older than one already taken for its
+ * channel is refused, and one signed too long ago reads as "no update known".
  * Android only installs it over this app when it's signed with the same
  * key, so only release builds update themselves (debug builds are signed
  * differently).
@@ -96,6 +98,21 @@ class AppUpdater(context: Context) {
         }
     }
 
+    /** When a feed was signed, in Unix seconds; feeds from before stamps have neither. */
+    internal data class Stamp(val seq: Long?, val signedAt: Long?)
+
+    /** What a feed's stamp says about it (the same rules as `nectarlink-feed-signature`). */
+    internal sealed interface Freshness {
+        /** News: read it, and keep its `seq` as the channel's highest. */
+        data object Fresh : Freshness
+
+        /** Older than a feed already taken for the channel: refused. */
+        data class Replayed(val seq: Long, val highest: Long) : Freshness
+
+        /** Signed longer ago than the channel's limit: no update known. Its `seq` still counts. */
+        data class Stale(val days: Long) : Freshness
+    }
+
     sealed interface State {
         data object Idle : State
         data object Checking : State
@@ -134,6 +151,19 @@ class AppUpdater(context: Context) {
         _autoInstall.value = on
     }
 
+    private val _autoCheck = MutableStateFlow(prefs.getBoolean(AUTO_CHECK, true))
+
+    /**
+     * Whether this phone checks GitHub for updates by itself: on its schedule, and when a
+     * paired PC hears of one (Settings). The "Check for updates" button checks either way.
+     */
+    val autoCheck: StateFlow<Boolean> = _autoCheck.asStateFlow()
+
+    fun setAutoCheck(on: Boolean) {
+        prefs.edit { putBoolean(AUTO_CHECK, on) }
+        _autoCheck.value = on
+    }
+
     // Kept from the first run: going by the version alone, a nightly install would leave
     // Nightly as soon as it took a release.
     private val _channel = MutableStateFlow(
@@ -164,7 +194,7 @@ class AppUpdater(context: Context) {
      */
     fun onHint(channel: String, version: String) {
         val heard = Channel.parse(channel) ?: return
-        if (!enabled || !(heard == Channel.Stable || _channel.value == Channel.Nightly)) return
+        if (!enabled || !_autoCheck.value || !(heard == Channel.Stable || _channel.value == Channel.Nightly)) return
         if (!isNewer(version, BuildConfig.VERSION_NAME)) return
         val now = SystemClock.elapsedRealtime()
         if (lastHintCheck != 0L && now - lastHintCheck < HINT_EVERY_MS) return
@@ -176,10 +206,11 @@ class AppUpdater(context: Context) {
     /**
      * For the background: checks when due and, with automatic updates on, installs a newer
      * release. Android 12 and later install it without asking once NectarLink has installed
-     * itself before; otherwise a notification asks for one tap.
+     * itself before; otherwise a notification asks for one tap. Nothing with automatic
+     * checks off.
      */
     suspend fun updateIfDue() {
-        if (!enabled || isBusy()) return
+        if (!enabled || !_autoCheck.value || isBusy()) return
         checkIfDue()
         installIfAutomatic()
     }
@@ -203,12 +234,11 @@ class AppUpdater(context: Context) {
 
     /**
      * Checks when due: daily on Stable, every six hours on Nightly (call when the
-     * app comes to the front). A paired PC's hints ([onHint]) come sooner.
+     * app comes to the front). A paired PC's hints ([onHint]) come sooner. Never with
+     * automatic checks off.
      */
     suspend fun checkIfDue() {
-        val last = prefs.getLong(LAST_CHECK, 0)
-        val every = if (_channel.value == Channel.Nightly) NIGHTLY_CHECK_EVERY_MS else CHECK_EVERY_MS
-        if (System.currentTimeMillis() - last < every) return
+        if (!checkDue(_autoCheck.value, _channel.value, prefs.getLong(LAST_CHECK, 0), System.currentTimeMillis())) return
         check()
     }
 
@@ -320,7 +350,30 @@ class AppUpdater(context: Context) {
         } finally {
             connection.disconnect()
         }
-        return checkedFeed(JSONObject(body), channel)
+        return takeFeed(channel, checkedFeed(JSONObject(body), channel))
+    }
+
+    /**
+     * The feed if it's news, or null (with a log line) when it's older than one
+     * already taken for the channel (served again) or was signed too long ago.
+     * Neither fails the check. A feed from before stamps is taken as before.
+     */
+    private fun takeFeed(channel: Channel, feed: JSONObject): JSONObject? {
+        val seqKey = "$FEED_SEQ${channel.key}"
+        val highest = if (prefs.contains(seqKey)) prefs.getLong(seqKey, 0) else null
+        val stamp = stampOf(feed)
+        val verdict = freshness(stamp, highest, System.currentTimeMillis() / 1000, maxAgeSeconds(channel))
+        if (verdict is Freshness.Replayed) {
+            Log.w(TAG, "refused the ${channel.key} feed: seq ${verdict.seq} is older than ${verdict.highest}")
+            return null
+        }
+        val after = highestAfter(stamp, highest)
+        if (after != null && after != highest) prefs.edit { putLong(seqKey, after) }
+        if (verdict is Freshness.Stale) {
+            Log.i(TAG, "the ${channel.key} feed was signed ${verdict.days} days ago; no update known")
+            return null
+        }
+        return feed
     }
 
     /** Whether this app may install apps (the user allows it once, in Settings). */
@@ -641,10 +694,18 @@ class AppUpdater(context: Context) {
         private const val RELEASE_DOWNLOADS = "https://github.com/thtbee/nectarlink/releases/download/"
         private const val NOTES = "https://github.com/thtbee/nectarlink/"
         private const val FEED_SCHEMA = 1
+        /** The highest `seq` taken per channel: `feedSeq.<channel>`. */
+        private const val FEED_SEQ = "feedSeq."
+        private const val DAY_SECONDS = 24L * 3600
+        /** How long a stable feed stays news: releases can be months apart. */
+        internal const val STABLE_MAX_AGE = 180 * DAY_SECONDS
+        /** How long a nightly feed stays news. */
+        internal const val NIGHTLY_MAX_AGE = 60 * DAY_SECONDS
         private const val MAX_FEED = 64 * 1024
         private const val UPDATE_CHANNEL = "channel"
         private const val LAST_CHECK = "lastCheck"
         private const val AUTO_INSTALL = "autoInstall"
+        private const val AUTO_CHECK = "autoCheck"
         private const val LAST_AUTOMATIC = "lastAutomatic"
         private const val UPDATES_DIR = "updates"
         private const val CHANNEL = "updates"
@@ -703,6 +764,16 @@ class AppUpdater(context: Context) {
         /** The channel a build belongs to: nightlies to Nightly, everything else to Stable. */
         fun channelOf(version: String): Channel = if (nightlyBuild(version) != null) Channel.Nightly else Channel.Stable
 
+        /**
+         * Whether a scheduled check is due at `now`: automatic checks are on and the last
+         * check was longer ago than the channel checks (daily on Stable, six-hourly on Nightly).
+         */
+        internal fun checkDue(autoCheck: Boolean, channel: Channel, lastCheck: Long, now: Long): Boolean {
+            if (!autoCheck) return false
+            val every = if (channel == Channel.Nightly) NIGHTLY_CHECK_EVERY_MS else CHECK_EVERY_MS
+            return now - lastCheck >= every
+        }
+
         /** A file name to save under: plain characters only, never a path. */
         internal fun isPlainName(name: String): Boolean =
             name.isNotEmpty() && name.length <= 128 && ".." !in name && name.all { it.isLetterOrDigit() && it.code < 128 || it in "-._" }
@@ -733,6 +804,36 @@ class AppUpdater(context: Context) {
                 }
             }
             return feed.put("files", kept)
+        }
+
+        /** The stamp in a feed: whole, non-negative seconds only, anything else counts as missing. */
+        internal fun stampOf(feed: JSONObject): Stamp {
+            fun seconds(value: Any?): Long? = when (value) {
+                is Int -> value.toLong()
+                is Long -> value
+                else -> null
+            }?.takeIf { it >= 0 }
+            return Stamp(seconds(feed.opt("seq")), seconds(feed.opt("signed_at")))
+        }
+
+        internal fun maxAgeSeconds(channel: Channel): Long = if (channel == Channel.Stable) STABLE_MAX_AGE else NIGHTLY_MAX_AGE
+
+        /**
+         * Judges a stamp against the highest `seq` taken for the channel before, at
+         * `now`. A feed without a `seq` or `signed_at` passes that check; a clock
+         * behind the signer's makes nothing stale.
+         */
+        internal fun freshness(stamp: Stamp, highest: Long?, now: Long, maxAge: Long): Freshness {
+            if (stamp.seq != null && highest != null && stamp.seq < highest) return Freshness.Replayed(stamp.seq, highest)
+            val signedAt = stamp.signedAt ?: return Freshness.Fresh
+            return if (now - signedAt > maxAge) Freshness.Stale((now - signedAt) / DAY_SECONDS) else Freshness.Fresh
+        }
+
+        /** The channel's highest `seq` after a feed that wasn't a replay. */
+        internal fun highestAfter(stamp: Stamp, highest: Long?): Long? = when {
+            stamp.seq == null -> highest
+            highest == null -> stamp.seq
+            else -> maxOf(stamp.seq, highest)
         }
 
         /** The feed's build as an update, if it's newer than `current` and has an APK. */

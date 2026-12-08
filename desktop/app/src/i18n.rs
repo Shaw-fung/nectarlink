@@ -24,6 +24,8 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("pl", "Polski"),
     ("uk", "Українська"),
     ("id", "Bahasa Indonesia"),
+    ("ko", "한국어"),
+    ("ar", "العربية"),
 ];
 
 /// [`LANGUAGES`] without the system's, as JSON for Settings: `[{ code, name }]`.
@@ -122,6 +124,8 @@ fn system_language(preferred: &[String]) -> &'static str {
             "ru" => "ru",
             "tr" => "tr",
             "vi" => "vi",
+            "ko" => "ko",
+            "ar" => "ar",
             // "in" is the old code for Indonesian, which Java and Android still report.
             "id" | "in" => "id",
             "pt" if rest.contains(&"br") => "pt_BR",
@@ -309,6 +313,11 @@ mod tests {
         assert_eq!(system_language(&list(&["uk-UA", "en-US"])), "uk");
         assert_eq!(system_language(&list(&["id-ID"])), "id");
         assert_eq!(system_language(&list(&["in-ID", "en-US"])), "id");
+        assert_eq!(system_language(&list(&["ko-KR", "en-US"])), "ko");
+        assert_eq!(system_language(&list(&["ko"])), "ko");
+        assert_eq!(system_language(&list(&["ar-SA", "en-US"])), "ar");
+        assert_eq!(system_language(&list(&["ar-EG"])), "ar");
+        assert_eq!(system_language(&list(&["ar"])), "ar");
         assert_eq!(system_language(&list(&["zh-Hans-CN"])), "zh_CN");
         assert_eq!(system_language(&list(&["zh-Hant-TW", "en"])), "zh_TW");
         assert_eq!(system_language(&list(&["zh-HK"])), "zh_TW");

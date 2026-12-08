@@ -65,7 +65,15 @@
 #endif
 
 #ifdef __linux__
+#include "nl_layer_shell_config.h"
 #include <QtGui/QStyleHints>
+#if NECTARLINK_HAS_LAYER_SHELL
+#include <LayerShellQt/window.h>
+#include <QtCore/QDir>
+#include <QtGui/QWindow>
+#include <algorithm>
+#include <type_traits>
+#endif
 #endif
 
 #ifdef __APPLE__
@@ -347,7 +355,8 @@ void prepare_qt_without_log()
 {
     // Windows get an alpha channel so the Mica backdrop can show through, and
     // D3D swap chains are presented with DirectComposition, without which
-    // transparent pixels render white (see spikes/s1-qt-rust, lesson 7).
+    // transparent pixels render white (lesson 7 of the Qt + Rust spike:
+    // `git show 34985f5bc:spikes/s1-qt-rust/README.md`).
     QQuickWindow::setDefaultAlphaBuffer(true);
     qputenv("QT_QPA_DISABLE_REDIRECTION_SURFACE", "1");
     qputenv("QSG_RENDER_LOOP", "basic");
@@ -524,22 +533,30 @@ bool start_external_drag(rust::Str file_path, rust::Str text_fallback)
     QPixmap dragPixmap;
     if (!path.isEmpty() && QFileInfo::exists(path)) {
         mime->setUrls({QUrl::fromLocalFile(path)});
-        // Decode only a small drag preview instead of a full multi-megapixel
-        // camera image on the GUI thread; targets receive the original file URL.
+        // Targets that take only image data (an image editor, a chat box)
+        // get the picture too, decoded once at a bounded size rather than a
+        // full multi-megapixel camera image on the GUI thread; the preview
+        // under the pointer is scaled from it. Targets that take files get
+        // the original through its URL.
+        constexpr int kImageSide = 2048;
+        constexpr qint64 kMaxSourcePixels = 64LL * 1000 * 1000;
+        constexpr int kPreviewSide = 96;
         QImageReader reader(path);
         reader.setAutoTransform(true);
         const QSize srcSize = reader.size();
-        if (srcSize.isValid()) {
-            QSize thumbSize = srcSize;
-            thumbSize.scale(96, 96, Qt::KeepAspectRatio);
-            if (!thumbSize.isEmpty())
-                reader.setScaledSize(thumbSize);
-        }
-        QImage preview = reader.read();
-        if (!preview.isNull()) {
-            if (preview.width() > 96 || preview.height() > 96)
-                preview = preview.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            dragPixmap = QPixmap::fromImage(preview);
+        // A square bound, so it doesn't matter whether the size is before
+        // or after the photo's EXIF rotation.
+        if (srcSize.isValid() && qint64(srcSize.width()) * srcSize.height() <= kMaxSourcePixels) {
+            if (srcSize.width() > kImageSide || srcSize.height() > kImageSide)
+                reader.setScaledSize(srcSize.scaled(kImageSide, kImageSide, Qt::KeepAspectRatio));
+            QImage image = reader.read();
+            if (!image.isNull()) {
+                if (image.width() > kImageSide || image.height() > kImageSide)
+                    image = image.scaled(kImageSide, kImageSide, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                dragPixmap = QPixmap::fromImage(
+                    image.scaled(kPreviewSide, kPreviewSide, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                mime->setImageData(image);
+            }
         }
     } else if (!text.isEmpty()) {
         mime->setText(text);
@@ -548,14 +565,15 @@ bool start_external_drag(rust::Str file_path, rust::Str text_fallback)
         return false;
     }
 
-    QObject *dragSource = QGuiApplication::focusWindow();
-    if (!dragSource)
-        dragSource = app;
-    QDrag drag(dragSource);
-    drag.setMimeData(mime);
+    // On the heap and owned by the application, which outlives the drag:
+    // a window can close during exec's nested event loop, and as the parent
+    // it would delete a QDrag still in use. Qt deletes the drag (and with
+    // it the mime data) once it's over; it isn't touched after exec.
+    auto *drag = new QDrag(app);
+    drag->setMimeData(mime);
     if (!dragPixmap.isNull())
-        drag.setPixmap(dragPixmap);
-    return drag.exec(Qt::CopyAction) != Qt::IgnoreAction;
+        drag->setPixmap(dragPixmap);
+    return drag->exec(Qt::CopyAction) != Qt::IgnoreAction;
 }
 
 namespace {
@@ -707,6 +725,9 @@ bool install_translator(rust::Str dir, rust::Str language)
     } else {
         delete app;
     }
+
+    // Apply the selected language's direction after replacing Qt's translators.
+    QGuiApplication::setLayoutDirection(locale.textDirection());
 
     // Windows already open show the new language at once.
     for (const QPointer<QQmlEngine> &engine : allEngines()) {
@@ -1258,6 +1279,196 @@ std::vector<std::string> processArguments()
 } // namespace
 #endif
 
+#if defined(__linux__) && NECTARLINK_HAS_LAYER_SHELL
+namespace {
+template <typename T, typename = void>
+struct HasActivateOnShow : std::false_type {};
+template <typename T>
+struct HasActivateOnShow<T, std::void_t<decltype(std::declval<T *>()->setActivateOnShow(false))>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct HasWantsActiveScreen : std::false_type {};
+template <typename T>
+struct HasWantsActiveScreen<T, std::void_t<decltype(std::declval<T *>()->setWantsToBeOnActiveScreen(true))>>
+    : std::true_type {};
+
+bool layerShellPluginAvailable()
+{
+    static const bool available = []() {
+        for (const QString &base : QCoreApplication::libraryPaths()) {
+            const QDir dir(base + QStringLiteral("/wayland-shell-integration"));
+            if (!dir.entryList({ QStringLiteral("*layer-shell*.so") }, QDir::Files).isEmpty())
+                return true;
+        }
+        return false;
+    }();
+    return available;
+}
+
+void syncIslandLayer(QWindow *win, LayerShellQt::Window *ls)
+{
+    if (!win || !ls)
+        return;
+
+    const QString pos = win->property("position").toString();
+    const bool atBottom = win->property("atBottom").toBool();
+
+    // Match IslandWindow.qml's edge (8 px) and horizontal side (6 px) offsets.
+    constexpr int kEdgeMargin = 8;
+    constexpr int kSideMargin = 6;
+    const LayerShellQt::Window::Anchor vAnchor =
+        atBottom ? LayerShellQt::Window::AnchorBottom : LayerShellQt::Window::AnchorTop;
+    const int top = atBottom ? 0 : kEdgeMargin;
+    const int bottom = atBottom ? kEdgeMargin : 0;
+
+    LayerShellQt::Window::Anchors anchors(vAnchor);
+    QMargins margins(0, top, 0, bottom);
+    if (pos == QLatin1String("left")) {
+        anchors |= LayerShellQt::Window::AnchorLeft;
+        margins.setLeft(kSideMargin);
+    } else if (pos == QLatin1String("right")) {
+        anchors |= LayerShellQt::Window::AnchorRight;
+        margins.setRight(kSideMargin);
+    }
+
+    if (ls->anchors() == anchors && ls->margins() == margins)
+        return;
+    ls->setAnchors(anchors);
+    ls->setMargins(margins);
+    if (win->isVisible())
+        win->requestUpdate();
+}
+
+void syncLaserLayer(QWindow *win, LayerShellQt::Window *ls)
+{
+    if (!win || !ls)
+        return;
+
+    const int tx = win->property("targetX").toInt();
+    const int ty = win->property("targetY").toInt();
+    const QMargins margins(std::max(0, tx), std::max(0, ty), 0, 0);
+    if (ls->margins() == margins)
+        return;
+    ls->setMargins(margins);
+    if (win->isVisible())
+        win->requestUpdate();
+}
+
+// Promotes NectarLink's overlay windows (Island, Shelf, Laser) to native
+// wlr-layer-shell surfaces on Wayland compositors that advertise
+// zwlr_layer_shell_v1, leaving MainWindow and MirrorWindow as xdg_toplevels.
+void attachLayerShellOverlay(QWindow *win)
+{
+    if (!win)
+        return;
+
+    const QString name = win->objectName();
+    const bool isIsland = name == QLatin1String("nectarIsland");
+    const bool isShelf = name == QLatin1String("nectarShelf");
+    const bool isLaser = name == QLatin1String("nectarLaser");
+    if (!isIsland && !isShelf && !isLaser)
+        return;
+
+    if (win->property("_nl_ls_attached").toBool()) {
+        if (isIsland)
+            syncIslandLayer(win, LayerShellQt::Window::get(win));
+        else if (isLaser)
+            syncLaserLayer(win, LayerShellQt::Window::get(win));
+        return;
+    }
+
+    // LayerShellQt::Window must be attached before the QWindow becomes visible;
+    // if a window slipped through already visible, tear down its xdg surface
+    // once and re-show it as a layer surface.
+    const bool wasVisible = win->isVisible();
+    if (wasVisible) {
+        win->hide();
+        win->destroy();
+    }
+
+    auto *ls = LayerShellQt::Window::get(win);
+    ls->setExclusiveZone(-1);
+    if constexpr (HasActivateOnShow<LayerShellQt::Window>::value)
+        ls->setActivateOnShow(false);
+    if constexpr (HasWantsActiveScreen<LayerShellQt::Window>::value) {
+        ls->setWantsToBeOnActiveScreen(true);
+    } else {
+        ls->setScreenConfiguration(LayerShellQt::Window::ScreenFromCompositor);
+    }
+
+    if (isIsland) {
+        ls->setLayer(LayerShellQt::Window::LayerTop);
+        ls->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+        ls->setScope(QStringLiteral("nectarlink-island"));
+        win->setProperty("layerShellActive", true);
+        win->setProperty("_nl_ls_attached", true);
+        syncIslandLayer(win, ls);
+    } else if (isShelf) {
+        ls->setLayer(LayerShellQt::Window::LayerTop);
+        ls->setAnchors(LayerShellQt::Window::Anchors(LayerShellQt::Window::AnchorRight));
+        ls->setMargins(QMargins(0, 0, 12, 0));
+        ls->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
+        ls->setScope(QStringLiteral("nectarlink-shelf"));
+        win->setProperty("_nl_ls_attached", true);
+    } else if (isLaser) {
+        ls->setLayer(LayerShellQt::Window::LayerOverlay);
+        ls->setAnchors(LayerShellQt::Window::Anchors(
+            LayerShellQt::Window::AnchorTop | LayerShellQt::Window::AnchorLeft));
+        ls->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+        ls->setScope(QStringLiteral("nectarlink-laser"));
+        win->setProperty("_nl_ls_attached", true);
+        syncLaserLayer(win, ls);
+    }
+
+    if (wasVisible)
+        win->show();
+}
+
+class WaylandLayerShellFilter final : public QObject {
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::Show) {
+            if (auto *win = qobject_cast<QWindow *>(watched)) {
+                if (win->property("_nl_ls_attached").toBool()) {
+                    const QString name = win->objectName();
+                    if (name == QLatin1String("nectarIsland"))
+                        syncIslandLayer(win, LayerShellQt::Window::get(win));
+                    else if (name == QLatin1String("nectarLaser"))
+                        syncLaserLayer(win, LayerShellQt::Window::get(win));
+                }
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+} // namespace
+#endif
+
+bool linux_layer_shell_ready()
+{
+#if defined(__linux__) && NECTARLINK_HAS_LAYER_SHELL
+    return QGuiApplication::platformName().startsWith(QLatin1String("wayland"))
+        && layerShellPluginAvailable();
+#else
+    return false;
+#endif
+}
+
+void linux_attach_layer_shell_overlays()
+{
+#if defined(__linux__) && NECTARLINK_HAS_LAYER_SHELL
+    if (!linux_layer_shell_ready())
+        return;
+    for (QWindow *win : QGuiApplication::topLevelWindows())
+        attachLayerShellOverlay(win);
+#endif
+}
+
 std::unique_ptr<QGuiApplication> create_qt_app()
 {
 #if defined(__linux__) || defined(__APPLE__)
@@ -1281,6 +1492,10 @@ std::unique_ptr<QGuiApplication> create_qt_app()
 #ifdef __linux__
     // On Wayland this is the app id, which is how the dock finds our icon and name.
     QGuiApplication::setDesktopFileName(QStringLiteral("nectarlink"));
+#if NECTARLINK_HAS_LAYER_SHELL
+    if (linux_layer_shell_ready())
+        app->installEventFilter(new WaylandLayerShellFilter(app.get()));
+#endif
 #endif
     QObject::connect(app.get(), &QCoreApplication::aboutToQuit, app.get(), []() {
         qtEventLoopRunning().store(false, std::memory_order_release);

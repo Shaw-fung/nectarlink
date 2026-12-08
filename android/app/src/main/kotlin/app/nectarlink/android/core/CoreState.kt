@@ -52,6 +52,10 @@ internal fun FfiQueueKind.isFileBacked(): Boolean = when (this) {
     -> false
 }
 
+/** Copied text or an image for a PC's clipboard. */
+internal fun FfiQueueKind.isClipboard(): Boolean =
+    this == FfiQueueKind.CLIPBOARD || this == FfiQueueKind.CLIPBOARD_IMAGE
+
 /** Normalizes multi-line queue titles to a single clean line for display. */
 fun formatQueueItemTitle(title: String, fallback: String, maxChars: Int = 44): String {
     val singleLine = title
@@ -81,8 +85,9 @@ internal fun FfiQueueItem.toUi(): QueueItemUi = QueueItemUi(
     bytesDone = bytesDone.toLong().coerceAtLeast(0L),
     filesTotal = filesTotal.toInt().coerceAtLeast(0),
     filesDone = filesDone.toInt().coerceAtLeast(0),
-    createdAtMs = createdAt * 1000L,
-    expiresAtMs = expiresAt * 1000L,
+    // The core keeps these in milliseconds already.
+    createdAtMs = createdAt,
+    expiresAtMs = expiresAt,
     attempts = attempts.toInt(),
     status = status,
     error = when (val s = status) {
@@ -624,6 +629,8 @@ internal fun Event.affectsCoreState(): Boolean = when (this) {
     is Event.Webcam,
     is Event.PcAudioFrame,
     is Event.CallAudioUplink,
+    is Event.CallAudioTestUplink,
+    is Event.CallAudioTestEnded,
     is Event.PcMirrorConfig,
     is Event.PcMirrorFrame,
     is Event.PcMirrorEnded,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use nectarlink_protocol::{
     DeviceId, Envelope, ErrorCode, PacketKind,
-    messages::{CallAudioStart, MirrorAudioConfig, StreamHeader, calls, types},
+    messages::{CallAudioStart, CallAudioStop, MirrorAudioConfig, StreamHeader, calls, types},
     read_video_packet, video_packet_header, write_frame,
 };
 
@@ -74,6 +74,14 @@ pub(crate) async fn stop(session: &Session) -> Result<()> {
     session.send(Envelope::empty(types::CALL_AUDIO_STOP)).await
 }
 
+/// The phone stopped carrying the call's sound by itself while the call went
+/// on (its system stopped letting it reach the sound): tells the PC why, so it
+/// says so instead of going quiet. Older PCs read it as a plain stop.
+pub(crate) async fn lost(session: &Session) -> Result<()> {
+    let body = CallAudioStop { reason: Some(calls::AUDIO_STOP_LOST.into()) };
+    session.send(Envelope::new(types::CALL_AUDIO_STOP, &body)?).await
+}
+
 /// The phone opened its `downlink` stream (header already read). The
 /// platform's sink takes it only while this PC asked for the call's sound.
 pub(crate) async fn receive_downlink(
@@ -131,8 +139,15 @@ pub(crate) async fn handle(shared: &Arc<Shared>, session: &Arc<Session>, env: &E
         }
         types::CALL_AUDIO_STOP => {
             // Either side: the phone stops carrying the sound, the PC stops playing it.
+            // A body that doesn't read is a plain stop, as from older devices.
+            let lost = env.body::<CallAudioStop>().is_ok_and(|b| b.lost());
             shared.stop_call_audio(&peer);
-            tokio::task::spawn_blocking(move || platform.call_audio_stop_requested(&peer));
+            if lost {
+                tracing::info!("the phone lost the call's sound while the call went on");
+                tokio::task::spawn_blocking(move || platform.call_audio_lost(&peer));
+            } else {
+                tokio::task::spawn_blocking(move || platform.call_audio_stop_requested(&peer));
+            }
             if env.id.is_some() {
                 session.send(Envelope::empty(types::OK).reply_to(env.id)).await?;
             }
@@ -194,10 +209,10 @@ pub(crate) async fn open(shared: &Arc<Shared>, session: &Session, uplink: bool) 
     if !allowed(shared, &session.peer) {
         return Err(Error::Denied);
     }
-    let (mut send, recv) = session.conn.open_bi().await.map_err(crate::error::net)?;
+    let (mut send, recv) = session.open_bi().await?;
     let op = if uplink { calls::OP_UPLINK } else { calls::OP_DOWNLINK };
     write_stream_header(&mut send, op).await?;
-    Ok(MirrorStream::spawn_stream(send, recv, true, false, None))
+    Ok(MirrorStream::spawn_stream(send, recv, true, false, None, None))
 }
 
 /// Hands each sound packet on until the stream ends or `call.audio.stop`.
@@ -279,9 +294,9 @@ pub(crate) async fn open_test(shared: &Arc<Shared>, session: &Session) -> Result
     if shared.call_audio_test_signal(&session.peer).is_none() {
         return Err(Error::NotFound);
     }
-    let (mut send, recv) = session.conn.open_bi().await.map_err(crate::error::net)?;
+    let (mut send, recv) = session.open_bi().await?;
     write_stream_header(&mut send, calls::OP_TEST_UPLINK).await?;
-    Ok(MirrorStream::spawn_stream(send, recv, true, false, None))
+    Ok(MirrorStream::spawn_stream(send, recv, true, false, None, None))
 }
 
 async fn write_stream_header(send: &mut SendStream, op: &str) -> Result<()> {
@@ -308,7 +323,7 @@ pub(crate) async fn receive_test_uplink(
         return refuse(send, recv);
     };
     let Some(session) = shared.session(&peer) else { return refuse(send, recv) };
-    let Ok((mut echo, echo_recv)) = session.conn.open_bi().await else { return refuse(send, recv) };
+    let Ok((mut echo, echo_recv)) = session.open_bi().await else { return refuse(send, recv) };
     let opened = async {
         write_stream_header(&mut echo, calls::OP_TEST_DOWNLINK).await?;
         write_packet(&mut echo, PacketKind::Config, 0, &config.to_cbor()).await

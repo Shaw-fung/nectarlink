@@ -265,10 +265,6 @@ Item {
     function openResult(result) {
         searchQuery = ""
         searchInput.text = ""
-        if (result.section === "quit") {
-            page.focusQuit()
-            return
-        }
         showSection(result.section, result.item)
     }
 
@@ -366,6 +362,9 @@ Item {
                                  && page.Window.window.visibility !== Window.Minimized)
         if (page.active && (page.sectionShown("storage") || page.sectionShown("appearance")))
             AppController.refreshDataRetention()
+        // Synced folders on screen: folder sync looks every minute again.
+        if (page.active && page.sectionShown("files"))
+            Preferences.folderSyncShown()
     }
 
     function formatTrigger(t) {
@@ -590,200 +589,19 @@ Item {
     }
 
     // ---- The sidebar: the sections in their groups (wide windows, Sidebar layout) ----
-    WheelScroll { flick: categoryRail }
-    Flickable {
+    SettingsNav {
         id: categoryRail
         visible: !page.onePage
         x: Theme.contentPadding
         y: Theme.contentPadding
         width: 232
         height: parent.height - Theme.contentPadding * 2
-        contentHeight: railCol.height
-        interactive: contentHeight > height
-        boundsBehavior: Flickable.StopAtBounds
-        clip: true
-
-        Column {
-            id: railCol
-            width: parent.width
-            spacing: 2
-            property string hoveredCategoryId: ""
-
-            Repeater {
-                model: page.groups
-                delegate: Column {
-                    id: railGroup
-                    required property var modelData
-                    required property int index
-                    width: railCol.width
-                    spacing: 2
-
-                    Txt {
-                        width: parent.width
-                        topPadding: railGroup.index === 0 ? 0 : 14
-                        bottomPadding: 6
-                        leftPadding: 12
-                        role: "label"
-                        size: 11.5
-                        font.family: Theme.fontLabel
-                        font.capitalization: Theme.graphite ? Font.AllUppercase : Font.MixedCase
-                        font.letterSpacing: Theme.graphite ? 0.8 : 0
-                        muted: true
-                        wrapMode: Text.WordWrap
-                        elide: Text.ElideNone
-                        text: railGroup.modelData.title
-                        Accessible.role: Accessible.Heading
-                    }
-
-                    Repeater {
-                        model: page.categories.filter((c) => c.group === railGroup.modelData.id)
-                        delegate: Rectangle {
-                            id: navItem
-                            required property var modelData
-                            readonly property bool selected: page.currentSection === modelData.id
-                            readonly property bool isHovered: railCol.hoveredCategoryId === modelData.id && navMouse.containsMouse
-                            readonly property var status: page.statusOf(modelData.id)
-                            readonly property bool needs: status.kind === "need"
-                            readonly property color fg: selected && !Theme.fluent && !Theme.glass
-                                ? (Theme.graphite ? Theme.surface : Theme.secondaryContainerContent)
-                                : Theme.surfaceContent
-                            width: railGroup.width
-                            // Long translations wrap to two lines.
-                            height: Math.max(40, navLabel.implicitHeight + 18)
-                            radius: Theme.radiusMd
-                            activeFocusOnTab: true
-                            color: Theme.fluent
-                                ? (navMouse.pressed ? Theme.subtleFillTertiary : (selected || isHovered ? Theme.subtleFillSecondary : "transparent"))
-                                : selected
-                                ? (Theme.graphite ? Theme.surfaceContent
-                                    : (Theme.glass
-                                        ? Qt.tint(Qt.rgba(1, 1, 1, Theme.dark ? 0.14 : 0.72), Qt.rgba(Theme.primary.r, Theme.primary.g, Theme.primary.b, Theme.dark ? 0.24 : 0.14))
-                                        : Theme.secondaryContainer))
-                                : (isHovered
-                                    ? (Theme.glass ? Qt.rgba(1, 1, 1, Theme.dark ? 0.08 : 0.36)
-                                        : Qt.rgba(Theme.surfaceContent.r, Theme.surfaceContent.g, Theme.surfaceContent.b, Theme.dark ? 0.06 : 0.04))
-                                    : "transparent")
-
-                            GlassRim {
-                                visible: Theme.glass && navItem.selected && width > 0 && height > 0
-                                radius: navItem.radius
-                                elevated: false
-                                strength: navItem.isHovered ? 1.25 : 1.0
-                                Behavior on strength { enabled: !Theme.reduceMotion; NumberAnimation { duration: Theme.fadeFast; easing.type: Easing.OutCubic } }
-                            }
-
-                            // Fluent: the accent pill of the selected item, as in WinUI's NavigationView.
-                            Rectangle {
-                                visible: Theme.fluent && navItem.selected
-                                anchors.left: parent.left
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: 3
-                                height: navMouse.pressed ? 10 : 16
-                                radius: 1.5
-                                color: Theme.primary
-                            }
-                            border.width: Theme.focusVisible(navItem) ? 2 : (Theme.graphite && selected ? 1 : 0)
-                            border.color: Theme.focusVisible(navItem) ? Theme.primary : Theme.outlineVariant
-
-                            Accessible.role: Accessible.PageTab
-                            Accessible.name: modelData.title
-                            Accessible.description: status.text
-                            Accessible.selected: selected
-                            Accessible.onPressAction: page.showSection(modelData.id)
-                            Keys.onPressed: (event) => {
-                                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-                                    page.showSection(navItem.modelData.id)
-                                    event.accepted = true
-                                }
-                            }
-
-                            SettingsIcon {
-                                id: navIcon
-                                readonly property bool light: navItem.modelData.light === true
-                                x: 12
-                                anchors.verticalCenter: parent.verticalCenter
-                                // Appearance's glyph is 20 px in the same 18 px slot,
-                                // so every label starts in one column.
-                                width: 18; height: 18
-                                glyphSize: light ? Theme.iconMd : Theme.iconSm
-                                weight: light ? Theme.iconLightWeight : Theme.iconWeight
-                                opticalSize: light ? Theme.iconLightOpticalSize : 0
-                                source: navItem.modelData.icon
-                                color: light && !navItem.selected ? Theme.surfaceContentVariant : navItem.fg
-                            }
-                            Txt {
-                                id: navLabel
-                                anchors.left: navIcon.right
-                                anchors.leftMargin: 12
-                                anchors.right: navTrail.left
-                                anchors.rightMargin: 8
-                                anchors.verticalCenter: parent.verticalCenter
-                                role: "label"
-                                size: 13
-                                text: navItem.modelData.title
-                                color: navItem.fg
-                                wrapMode: Text.WordWrap
-                                maximumLineCount: 2
-                                elide: Text.ElideRight
-                            }
-
-                            Row {
-                                id: navTrail
-                                anchors.right: parent.right
-                                anchors.rightMargin: 10
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 6
-                                NewPill {
-                                    visible: page.newSections.indexOf(navItem.modelData.id) >= 0
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
-                                // Not by color alone: an icon with its own name.
-                                StrokeIcon {
-                                    visible: navItem.needs
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: 14; height: 14
-                                    path: StrokeIcons.settingsWarning
-                                    color: navItem.selected && !Theme.fluent ? navItem.fg : Theme.warning
-                                    Accessible.role: Accessible.Graphic
-                                    Accessible.name: navItem.status.text
-                                }
-                                Rectangle {
-                                    visible: navItem.modelData.id === "devices" && DeviceList.count > 0
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    height: 20
-                                    width: Math.max(20, navBadgeTxt.implicitWidth + 10)
-                                    radius: Theme.graphite ? Theme.radiusSm : 10
-                                    color: navItem.selected
-                                        ? Qt.rgba(navItem.fg.r, navItem.fg.g, navItem.fg.b, 0.16)
-                                        : Theme.surfaceContainerHighest
-                                    Txt {
-                                        id: navBadgeTxt
-                                        anchors.centerIn: parent
-                                        role: "caption"
-                                        text: String(DeviceList.count)
-                                        color: navItem.selected ? navItem.fg : Theme.surfaceContentVariant
-                                    }
-                                }
-                            }
-
-                            MouseArea {
-                                id: navMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onContainsMouseChanged: {
-                                    if (containsMouse)
-                                        railCol.hoveredCategoryId = navItem.modelData.id
-                                    else if (railCol.hoveredCategoryId === navItem.modelData.id)
-                                        railCol.hoveredCategoryId = ""
-                                }
-                                onClicked: page.showSection(navItem.modelData.id)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        groups: page.groups
+        categories: page.categories
+        currentSection: page.currentSection
+        statuses: page.statuses
+        newSections: page.newSections
+        onPicked: (id) => page.showSection(id)
     }
 
     // Search and the settings:quit link find Quit NectarLink in General:
@@ -1720,7 +1538,8 @@ Item {
                                 onToggled: (on) => Preferences.batteryAlerts = on
                             }
                         }
-                        // Sub-row: Full charge alert target (100% or 80% Protect battery)
+                        // Sub-rows: the levels to alert at. A phone with its own charging
+                        // limits on sends them, and those win (#1219).
                         Column {
                             id: batteryThresholdBlock
                             visible: Preferences.batteryAlerts
@@ -1747,14 +1566,10 @@ Item {
                                 width: parent.width
                                 iconPath: StrokeIcons.bolt
                                 title: qsTr("Full charge target")
-                                description: qsTr("Alert at 100%, or at 80% if your phone has battery protection enabled.")
-                                Segmented {
-                                    options: [
-                                        { value: 100, label: qsTr("100% (Standard)") },
-                                        { value: 80, label: qsTr("80% (Protect battery)") }
-                                    ]
-                                    value: Preferences.batteryFullThreshold <= 80 ? 80 : 100
-                                    onPicked: (val) => Preferences.batteryFullThreshold = val
+                                description: qsTr("Alert once when a charging phone reaches this level. A phone with its own limits uses those.")
+                                ChargeTargetPicker {
+                                    target: Preferences.batteryFullThreshold
+                                    onPicked: (val) => Preferences.batteryFullThreshold = Number(val)
                                 }
                             }
                         }
@@ -2310,15 +2125,14 @@ Item {
                     }
                 }
 
+                // One footer with both, like every other section (#1182).
                 RelatedLink {
                     text: qsTr("Clipboard history is in")
                     linkText: page.sectionTitle("storage")
                     onActivated: page.showSection("storage")
-                }
-                RelatedLink {
-                    text: qsTr("Copy received files is in")
-                    linkText: page.sectionTitle("files")
-                    onActivated: page.showSection("files")
+                    moreText: qsTr("Copy received files is in")
+                    moreLinkText: page.sectionTitle("files")
+                    onMoreActivated: page.showSection("files")
                 }
             }
 
@@ -2401,7 +2215,7 @@ Item {
                             width: parent.width
                             iconPath: StrokeIcons.keyboard
                             title: qsTr("Enter sends messages")
-                            description: qsTr("In mirroring and app windows, Enter presses the app's Send and Ctrl+Enter makes a new line. Needs Assist on the phone.")
+                            description: qsTr("When you type on the phone from this PC, Enter presses the app's Send and Shift+Enter or Ctrl+Enter makes a new line. Needs Assist on the phone.")
                             Toggle {
                                 label: qsTr("Enter sends messages")
                                 checked: Preferences.enterSends
@@ -2571,7 +2385,7 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             variant: "tonal"
                             size: "sm"
-                            enabled: !Webcam.addonBusy
+                            enabled: !Webcam.addonBusy && !Webcam.addonNeedsProgramFiles
                             text: qsTr("Set up")
                             onClicked: Webcam.setupAddon()
                         }
@@ -2595,8 +2409,16 @@ Item {
                             width: parent.width
                             iconPath: StrokeIcons.video
                             title: qsTr("Virtual camera add-on")
-                            description: Webcam.addonRegistered
+                            description: Webcam.addonStatus !== ""
+                                ? Webcam.addonStatus
+                                : Webcam.addonRegistered
                                 ? qsTr("Registered for Zoom, Teams & Meet.")
+                                : Webcam.addonNeedsProgramFiles
+                                ? qsTr("Needs NectarLink in its default folder, Program Files. Reinstall it there to use this; your settings and pairings stay.")
+                                : Webcam.addonNeedsSignedApp
+                                ? qsTr("Needs NectarLink signed with an Apple Developer ID, which this preview isn't yet. macOS only adds a camera from a signed app.")
+                                : Qt.platform.os === "osx"
+                                ? qsTr("One-time setup for Zoom, Teams & Meet. macOS asks you to approve it.")
                                 : qsTr("One-time setup (admin required) for Zoom, Teams & Meet.")
                             Row {
                                 spacing: 12
@@ -2621,9 +2443,18 @@ Item {
                                 }
                                 Button {
                                     anchors.verticalCenter: parent.verticalCenter
+                                    visible: Webcam.addonNeedsApproval
+                                    variant: "tonal"
+                                    size: "sm"
+                                    text: qsTr("Open System Settings")
+                                    onClicked: Webcam.openApprovalSettings()
+                                }
+                                Button {
+                                    anchors.verticalCenter: parent.verticalCenter
                                     variant: Webcam.addonRegistered ? "outline" : "tonal"
                                     size: "sm"
-                                    enabled: !Webcam.addonBusy
+                                    enabled: !Webcam.addonBusy && (Webcam.addonRegistered
+                                        || (!Webcam.addonNeedsProgramFiles && !Webcam.addonNeedsSignedApp))
                                     text: Webcam.addonRegistered ? qsTr("Remove") : qsTr("Set up")
                                     onClicked: Webcam.addonRegistered ? Webcam.removeAddon() : Webcam.setupAddon()
                                 }
@@ -2965,8 +2796,11 @@ Item {
                             width: parent.width
                             iconPath: StrokeIcons.mic
                             title: qsTr("Phone as microphone")
+                            // Live into speakers: still say why apps don't see it (#1215).
                             description: PhoneMic.phase === "live"
-                                ? qsTr("Live from %1, playing into %2.").arg(PhoneMic.deviceName).arg(PhoneMic.outputName)
+                                ? (PhoneMic.cable
+                                    ? qsTr("Live from %1, playing into %2.").arg(PhoneMic.deviceName).arg(PhoneMic.outputName)
+                                    : qsTr("Live from %1, playing into %2. Other apps can pick it as a microphone once a virtual audio cable such as VB-CABLE is installed.").arg(PhoneMic.deviceName).arg(PhoneMic.outputName))
                                 : PhoneMic.phase === "asking"
                                     ? qsTr("Tap Start on %1.").arg(PhoneMic.deviceName)
                                     : PhoneMic.cable
@@ -3719,8 +3553,9 @@ Item {
                         Item {
                             id: appearanceBottomPair
                             readonly property bool showGraphiteAmoled: Theme.graphite && Theme.dark
-                            // Fluent picks its backdrop in the row above.
-                            readonly property bool showMica: Qt.platform.os === "windows" && !Theme.fluent
+                            // Fluent picks its backdrop in the row above, and Glass
+                            // always has its own, so the switch would say nothing true.
+                            readonly property bool showMica: Qt.platform.os === "windows" && Theme.micaSwitchShown
                                 && !!Window.window && Window.window.systemBackdropSupported === true
                             visible: !Theme.hive && (showMica || showGraphiteAmoled)
                             width: parent.width
@@ -3782,7 +3617,7 @@ Item {
                                 description: Qt.platform.os === "windows"
                                     ? qsTr("Tint window with desktop wallpaper.")
                                     : qsTr("Only on Windows 11.")
-                                readonly property bool blockedByAmoled: Theme.amoled && !Theme.glass
+                                readonly property bool blockedByAmoled: Theme.amoled
                                 opacity: Qt.platform.os === "windows" && !blockedByAmoled ? 1.0 : 0.5
                                 Toggle {
                                     label: qsTr("Mica backdrop")
@@ -4195,7 +4030,7 @@ Item {
                             ListRow {
                                 id: islandEdgeRow
                                 // Only the floating pill has a place on the screen.
-                                visible: !Qt.platform.pluginName.startsWith("wayland") && !page.islandInMenuBar
+                                visible: (!Qt.platform.pluginName.startsWith("wayland") || AppController.layerShellSupported) && !page.islandInMenuBar
                                 width: parent.width
                                 title: qsTr("Island edge")
                                 newKey: "island-edge"
@@ -4219,7 +4054,7 @@ Item {
                             // #472: so it doesn't sit over another app's own bar.
                             ListRow {
                                 id: islandPositionRow
-                                visible: !Qt.platform.pluginName.startsWith("wayland") && !page.islandInMenuBar
+                                visible: (!Qt.platform.pluginName.startsWith("wayland") || AppController.layerShellSupported) && !page.islandInMenuBar
                                 width: parent.width
                                 title: qsTr("Island position")
                                 description: qsTr("Where the pill sits along that edge.")
@@ -4847,7 +4682,7 @@ Item {
                             iconPath: StrokeIcons.shield
                             title: qsTr("Send an anonymous daily count")
                             newKey: "daily-count"
-                            description: qsTr("Once a day: the app's version, the platform and model, and how often each feature worked or failed. No ID and nothing personal.")
+                            description: qsTr("Once a day: the app's version, the platform and model, how often each feature worked or failed, and a random ID made only for counting installs. Nothing personal.")
                             Toggle {
                                 label: qsTr("Send an anonymous daily count")
                                 checked: Preferences.dailyCount
@@ -5226,8 +5061,8 @@ Item {
                             description: Preferences.usbDebugging !== Preferences.usbDebuggingAtStart()
                                 ? qsTr("Applies when NectarLink restarts.")
                                 : Preferences.usbDebugging
-                                    ? qsTr("Connect, pair, install the app and start Elevated over a USB cable. Your phone asks once to allow USB debugging.")
-                                    : qsTr("Off: NectarLink never asks a phone on a cable for USB debugging. Wi-Fi works as usual.")
+                                    ? qsTr("Connect, pair, install the app and start Elevated over a USB cable. Your phone asks once to allow USB debugging. Elevated also starts without a cable over Wireless debugging on the phone.")
+                                    : qsTr("Off: NectarLink never asks a phone on a cable for USB debugging. Wi-Fi works as usual, and Elevated can still start over Wireless debugging on the phone.")
                             Toggle {
                                 label: qsTr("Use USB debugging")
                                 checked: Preferences.usbDebugging

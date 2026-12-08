@@ -72,7 +72,10 @@ pub struct DeviceInfo {
     pub accent: Option<u32>,
     #[uniffi(default = None)]
     pub screen: Option<ScreenShape>,
-    /// Identifies the device across reinstalls; see [`install_id_from`].
+    /// For this device: the install's secret from [`install_id_from`], which the core
+    /// never sends (each peer gets its own install ID from it once paired). For a
+    /// peer: the install ID it gave this device, so a re-paired one replaces its old
+    /// entry.
     #[uniffi(default = None)]
     pub install_id: Option<String>,
 }
@@ -105,6 +108,13 @@ pub struct Battery {
     /// Wi-Fi signal bars (0-4), if known.
     #[uniffi(default = None)]
     pub wifi_bars: Option<u8>,
+    /// The phone's upper charging limit, for its PCs to alert at (#1219):
+    /// set only while the phone's limit alerts are on and shared with PCs.
+    #[uniffi(default = None)]
+    pub unplug_at: Option<u8>,
+    /// The phone's lower charging limit, likewise.
+    #[uniffi(default = None)]
+    pub plug_in_at: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -547,6 +557,9 @@ pub struct Transfer {
     /// True when the sender handed off a single document that should open with
     /// the default app once it arrives (`docs/protocol/files.md`).
     pub open_on_arrival: bool,
+    /// True when the sender wants the receiver to open the system Share sheet
+    /// once the files arrive (`docs/protocol/files.md`).
+    pub share_on_arrival: bool,
 }
 
 /// Never prints file names (protocol v0 §11).
@@ -1445,6 +1458,42 @@ pub enum MirrorSendResult {
     Closed,
 }
 
+/// Why the phone ended a stream ([`MirrorStream::end_because`]), for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MirrorEndReason {
+    /// Nothing more is known.
+    Stopped,
+    /// The phone's user stopped it.
+    StoppedHere,
+    /// The PC asked to stop.
+    StoppedByViewer,
+    /// Paused for a banking app.
+    BankingPause,
+    /// The screen capture or the Elevated helper ended by itself.
+    CaptureEnded,
+    /// The screen capture or the Elevated helper failed.
+    CaptureFailed,
+    /// The Elevated helper sent something that can't be right.
+    BadPacket,
+    /// A new session for the same PC took its place.
+    Replaced,
+}
+
+impl From<MirrorEndReason> for core::MirrorEndReason {
+    fn from(reason: MirrorEndReason) -> Self {
+        match reason {
+            MirrorEndReason::Stopped => core::MirrorEndReason::Stopped,
+            MirrorEndReason::StoppedHere => core::MirrorEndReason::StoppedHere,
+            MirrorEndReason::StoppedByViewer => core::MirrorEndReason::StoppedByViewer,
+            MirrorEndReason::BankingPause => core::MirrorEndReason::BankingPause,
+            MirrorEndReason::CaptureEnded => core::MirrorEndReason::CaptureEnded,
+            MirrorEndReason::CaptureFailed => core::MirrorEndReason::CaptureFailed,
+            MirrorEndReason::BadPacket => core::MirrorEndReason::BadPacket,
+            MirrorEndReason::Replaced => core::MirrorEndReason::Replaced,
+        }
+    }
+}
+
 /// This phone's screen (or its sound) going to one PC.
 #[derive(Debug, uniffi::Object)]
 pub struct MirrorStream(core::MirrorStream);
@@ -1483,6 +1532,12 @@ impl MirrorStream {
     /// Ends the stream (`close` frees the object, as for every object).
     pub fn end(&self) {
         self.0.close();
+    }
+
+    /// Ends the stream, saying why for the phone's log (#1113). The first
+    /// reason given stays.
+    pub fn end_because(&self, reason: MirrorEndReason) {
+        self.0.close_because(reason.into());
     }
 }
 
@@ -1523,6 +1578,9 @@ pub struct MirrorOptions {
     /// With `sound_only`: go without the sound rather than show Android's
     /// screen-capture prompt for it (the PC's app windows, #1061).
     pub no_prompt: bool,
+    /// The notification (its `StatusBarNotification.key`) whose click on the
+    /// PC opened `app`: its screen opens in the window once the app is there.
+    pub notification_key: Option<String>,
 }
 
 /// The phone's screen as the pointer the PC's mouse moves sees it, and how
@@ -2525,6 +2583,8 @@ impl From<core::Battery> for Battery {
             cell_bars: b.cell_bars,
             cell_type: b.cell_type,
             wifi_bars: b.wifi_bars,
+            unplug_at: b.unplug_at,
+            plug_in_at: b.plug_in_at,
         }
     }
 }
@@ -2539,6 +2599,8 @@ impl From<Battery> for core::Battery {
             cell_bars: b.cell_bars,
             cell_type: b.cell_type,
             wifi_bars: b.wifi_bars,
+            unplug_at: b.unplug_at,
+            plug_in_at: b.plug_in_at,
         }
         .sanitized()
     }
@@ -2846,6 +2908,7 @@ impl From<core::Transfer> for Transfer {
             recording: t.recording,
             markers: t.markers.into_iter().map(Into::into).collect(),
             open_on_arrival: t.open_on_arrival,
+            share_on_arrival: t.share_on_arrival,
         }
     }
 }
@@ -3335,6 +3398,9 @@ pub trait Platform: Send + Sync {
     fn mirror_stop_requested(&self, pc_id: String, session: u32);
     /// The PC needs a keyframe.
     fn mirror_keyframe_requested(&self, pc_id: String, session: u32);
+    /// The PC clicked a notification (its key) of the app in its window
+    /// `session`, which is open: open its screen there. Must return quickly.
+    fn mirror_open_notification(&self, pc_id: String, session: u32, key: String);
     /// The PC resized an app window (`session` != 0) to `width × height`,
     /// the app drawing at `zoom` percent of its usual size.
     fn mirror_resize_requested(&self, pc_id: String, session: u32, width: u32, height: u32, zoom: u32);
@@ -3700,6 +3766,7 @@ impl core::Platform for PlatformAdapter {
             sound_only: options.sound_only,
             app_user: options.app_user,
             no_prompt: options.no_prompt,
+            notification_key: options.notification_key.clone(),
         };
         if self.0.mirror_requested(peer.to_string(), options) {
             Ok(())
@@ -3712,6 +3779,9 @@ impl core::Platform for PlatformAdapter {
     }
     fn mirror_keyframe_requested(&self, peer: &DeviceId, session: u32) {
         self.0.mirror_keyframe_requested(peer.to_string(), session);
+    }
+    fn mirror_open_notification(&self, peer: &DeviceId, session: u32, key: &str) {
+        self.0.mirror_open_notification(peer.to_string(), session, key.to_owned());
     }
     fn mirror_resize_requested(&self, peer: &DeviceId, session: u32, width: u32, height: u32, zoom: u32) {
         self.0.mirror_resize_requested(peer.to_string(), session, width, height, zoom);
@@ -4604,12 +4674,6 @@ impl NectarlinkNode {
         self.run(async move { Ok(node.diag_log_answer(peer, share).await?) }).await
     }
 
-    /// Whether `id` still waits for this phone's user to answer its request
-    /// for the log.
-    pub fn report_log_waiting(&self, id: String) -> bool {
-        parse_id(&id).is_ok_and(|peer| self.node.diag_log_waiting(&peer))
-    }
-
     pub async fn ring(&self, id: String, on: bool) -> Result<()> {
         let id = parse_id(&id)?;
         let node = self.node.clone();
@@ -4786,6 +4850,14 @@ impl NectarlinkNode {
         let id = parse_id(&id)?;
         let node = self.node.clone();
         self.run(async move { Ok(node.send_handoff_files(id, files).await?) }).await
+    }
+
+    /// Sends files and asks the receiver to show its share chooser on arrival.
+    pub async fn send_share_files(&self, id: String, files: Vec<FileToSend>) -> Result<String> {
+        let files = files_to_send(files)?;
+        let id = parse_id(&id)?;
+        let node = self.node.clone();
+        self.run(async move { Ok(node.send_share_files(id, files).await?) }).await
     }
 
     /// Sends a voice recording and its markers to a paired PC; returns the
@@ -5689,6 +5761,7 @@ impl NectarlinkNode {
             app_user: None,
             window,
             no_prompt: false,
+            notification_key: None,
         };
         self.run(async move { Ok(node.mirror_start(id, options).await?) }).await
     }
@@ -5787,6 +5860,18 @@ impl NectarlinkNode {
         let node = self.node.clone();
         self.run(async move {
             node.call_audio_stop(id).await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The phone's system stopped letting it reach the call's sound while the
+    /// call went on: the sound is back on the phone, and the PC is told why.
+    pub async fn call_audio_lost(&self, pc_id: String) -> Result<()> {
+        let id = parse_id(&pc_id)?;
+        let node = self.node.clone();
+        self.run(async move {
+            node.call_audio_lost(id).await;
             Ok(())
         })
         .await
@@ -6282,8 +6367,10 @@ pub fn theme_scheme_from_seed(seed_rgb: u32) -> FfiThemeScheme {
     core::scheme_from_seed_rgb(seed_rgb).into()
 }
 
-/// The install ID for a platform ID that survives reinstalls (Android's `ANDROID_ID`):
-/// a salted hash, so the raw ID never leaves the device. `None` for an empty input.
+/// This install's secret for a platform ID that survives reinstalls (Android's
+/// `ANDROID_ID`): a salted hash, for [`DeviceInfo::install_id`]. Neither it nor the raw
+/// ID ever leaves the device; each peer gets its own install ID made from it, once a
+/// pairing is confirmed. `None` for an empty input.
 #[uniffi::export]
 pub fn install_id_from(platform_id: String) -> Option<String> {
     core::install_id_from(&platform_id)
@@ -6329,7 +6416,7 @@ const PHONE_LOG_SEGMENT_BYTES: u64 = 256 * 1024;
 pub fn init_logging(filter: String, diag_dir: String, data_dir: String, version: String) {
     use std::sync::Arc;
 
-    use core::diag::{self, RingLayer, RingLog};
+    use core::diag::{self, RedactedLayer, RingLayer, RingLog};
     use tracing_subscriber::{EnvFilter, prelude::*};
     let diag_dir = std::path::PathBuf::from(diag_dir);
     let _ = DIAG_DIR.set(diag_dir.clone());
@@ -6338,10 +6425,12 @@ pub fn init_logging(filter: String, diag_dir: String, data_dir: String, version:
     diag::health::init(&diag_dir);
     diag::crash::install_panic_hook();
     let filter = EnvFilter::try_new(&filter).unwrap_or_else(|_| EnvFilter::new("info"));
+    // The platform log gets what the activity log keeps, hidden and redacted
+    // the same way: other apps with log access, and adb, can read logcat.
     #[cfg(target_os = "android")]
-    let layer = paranoid_android::layer("Nectarlink").with_ansi(false);
+    let layer = RedactedLayer::new(paranoid_android::AndroidLogMakeWriter::new("Nectarlink".to_owned()));
     #[cfg(not(target_os = "android"))]
-    let layer = tracing_subscriber::fmt::layer();
+    let layer = RedactedLayer::new(std::io::stderr);
     let ring = RingLog::open(&diag_dir.join("logs"), PHONE_LOG_SEGMENT_BYTES)
         .ok()
         .map(|r| RingLayer::new(Arc::new(r)));
@@ -6711,6 +6800,13 @@ pub fn daily_count_sent() {
     core::diag::usage::sent(&diag_dir(), now_secs());
 }
 
+/// The daily count is off: deletes the install's count ID, so a count turned
+/// on again later starts with a new one.
+#[uniffi::export]
+pub fn daily_count_forget() {
+    core::diag::usage::forget(&diag_dir());
+}
+
 /// The report that couldn't be sent yet, to send at the next update check.
 #[uniffi::export]
 pub fn report_pending() -> Option<OutgoingReport> {
@@ -6904,7 +7000,7 @@ fn answers(entries: Vec<core::diag::send::ThreadEntry>) -> Vec<ReportAnswer> {
 /// `body`) for its `comments_url`; none when GitHub didn't answer.
 #[uniffi::export]
 pub fn report_thread(rid: String, status: u16, body: Vec<u8>) -> Option<Vec<ReportAnswer>> {
-    core::diag::send::read_thread(&rid, status, &body).map(answers)
+    core::diag::send::read_thread(&rid, status, &body).map(|t| answers(core::diag::send::visible(t)))
 }
 
 /// The newest answer from anyone but the person, for a notification.
@@ -6966,11 +7062,8 @@ pub fn report_reply_sent(rid: String) {
     }
 }
 
-/// Longest reply, in characters.
-#[uniffi::export]
-pub fn report_reply_max_chars() -> u32 {
-    core::diag::send::MAX_REPLY_CHARS as u32
-}
+#[cfg(test)]
+mod conversion_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7082,6 +7175,8 @@ mod tests {
             cell_bars: Some(7),
             cell_type: Some("  5G\n".into()),
             wifi_bars: Some(9),
+            unplug_at: None,
+            plug_in_at: None,
         }
         .into();
         assert_eq!(b.level, 100);
@@ -7093,6 +7188,26 @@ mod tests {
         assert_eq!(back.cell_bars, Some(4));
         assert_eq!(back.cell_type.as_deref(), Some("5G"));
         assert_eq!(back.wifi_bars, Some(4));
+    }
+
+    #[test]
+    fn battery_limits_cross_the_boundary_and_out_of_range_ones_are_dropped() {
+        let phone = |unplug_at, plug_in_at| Battery {
+            level: 64,
+            charging: true,
+            plugged: Some("usb".into()),
+            full_in: None,
+            cell_bars: None,
+            cell_type: None,
+            wifi_bars: None,
+            unplug_at,
+            plug_in_at,
+        };
+        let b: core::Battery = phone(Some(80), Some(20)).into();
+        assert_eq!((b.unplug_at, b.plug_in_at), (Some(80), Some(20)));
+        assert_eq!(Battery::from(b), phone(Some(80), Some(20)));
+        let odd: core::Battery = phone(Some(30), Some(70)).into();
+        assert_eq!((odd.unplug_at, odd.plug_in_at), (None, None));
     }
 
     #[test]

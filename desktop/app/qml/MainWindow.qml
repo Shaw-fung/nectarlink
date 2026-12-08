@@ -8,6 +8,9 @@ import app.nectarlink
 // is paired it shows the welcome (pairing) screen instead.
 NativeWindow {
     id: window
+    // Right-to-left languages (Arabic) mirror the whole window.
+    LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
+    LayoutMirroring.childrenInherit: true
 
     // Closing goes through handleClose(): ask the first time, quit, or keep
     // running in the tray (#814). NativeWindow lets every close through once
@@ -410,12 +413,10 @@ NativeWindow {
     // through before it's there reveals the bare desktop (a flash), so the
     // window turns translucent only once the backdrop is in place, and opaque again
     // before it is removed.
-    // Hive keeps its own fixed colors, so it never shows the wallpaper through.
-    // Windows 10 has no backdrop: the window stays opaque there.
-    // Fluent shows the backdrop picked for it (Mica unless changed), as WinUI apps do.
+    // Which themes want it is Theme.backdropWanted. Windows 10 has no
+    // backdrop: the window stays opaque there.
     readonly property bool wantBackdrop: Qt.platform.os === "windows" && systemBackdropSupported
-        && (Theme.fluent ? Preferences.fluentBackdrop !== "none" : Preferences.backdrop)
-        && (Theme.glass || !Theme.amoled) && !Theme.hive
+        && Theme.backdropWanted
     property bool micaApplied: false
     property bool micaVisible: false
     backdrop: micaApplied
@@ -1093,6 +1094,7 @@ NativeWindow {
 
         Item {
             id: topBar
+            anchors.left: parent.left
             width: parent.width - captionButtons.width
             height: Theme.topBarHeight
             IconButton {
@@ -1133,7 +1135,12 @@ NativeWindow {
             Rectangle {
                 id: sharingPill
                 readonly property bool shown: AppController.pcMirrorActive
-                readonly property real room: topBarActions.x - (pageTitle.x + pageTitle.width) - 32
+                readonly property bool rtl: LayoutMirroring.enabled
+                readonly property real titleEnd: rtl ? parent.width - pageTitle.x : pageTitle.x + pageTitle.width
+                readonly property real actionsStart: rtl ? parent.width - topBarActions.x - topBarActions.width : topBarActions.x
+                readonly property real room: actionsStart - titleEnd - 32
+                readonly property real offset: Math.max(titleEnd + 16,
+                    Math.min((parent.width - width) / 2, actionsStart - width - 16))
                 readonly property string fullText: AppController.pcMirrorDeviceName.length > 0
                     ? qsTr("Sharing screen with %1").arg(AppController.pcMirrorDeviceName)
                     : qsTr("Sharing screen")
@@ -1141,8 +1148,7 @@ NativeWindow {
                 height: 34
                 width: Math.max(0, Math.min(14 + 10 + 8 + sharingLabel.implicitWidth + 12 + stopSharing.width + 4, room))
                 radius: height / 2
-                x: Math.max(pageTitle.x + pageTitle.width + 16,
-                            Math.min((parent.width - width) / 2, topBarActions.x - width - 16))
+                x: rtl ? parent.width - width - offset : offset
                 anchors.verticalCenter: parent.verticalCenter
                 visible: (shown || opacity > 0) && room > 120
                 opacity: shown ? 1 : 0

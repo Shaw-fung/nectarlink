@@ -11,6 +11,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import app.nectarlink.android.BuildConfig
 import app.nectarlink.android.core.Device
+import app.nectarlink.android.core.LocalNetwork
 import app.nectarlink.android.elevated.Elevated
 import app.nectarlink.android.mirror.InputService
 import app.nectarlink.core.Link
@@ -22,6 +23,7 @@ import app.nectarlink.core.ReportOutcome
 import app.nectarlink.core.ReportPair
 import app.nectarlink.core.crashCardFixedIn
 import app.nectarlink.core.dailyCountDue
+import app.nectarlink.core.dailyCountForget
 import app.nectarlink.core.knownCrashesUrl
 import app.nectarlink.core.dailyCountSent
 import app.nectarlink.core.reportAnswer
@@ -63,10 +65,11 @@ object Reports {
         val checks = buildList {
             add(pair("notification_access", onOff(NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName))))
             add(pair("battery_unrestricted", onOff(power?.isIgnoringBatteryOptimizations(context.packageName) == true)))
-            if (Build.VERSION.SDK_INT >= 33) {
-                add(pair("post_notifications", granted(context, Manifest.permission.POST_NOTIFICATIONS)))
-                add(pair("nearby_wifi", granted(context, Manifest.permission.NEARBY_WIFI_DEVICES)))
+            for ((name, permission) in permissionChecks(Build.VERSION.SDK_INT)) {
+                add(pair(name, granted(context, permission)))
             }
+            // Android 17: without it no PC on the network can be reached (#1204).
+            if (LocalNetwork.needed()) add(pair("local_network", granted(context, LocalNetwork.PERMISSION)))
             add(pair("background_kills", Crashes.backgroundKills(context).toString()))
             // How the PC's taps reach the phone: without either, a mirror only shows the
             // screen, and most "it takes no clicks" reports turn on this (#696).
@@ -80,6 +83,19 @@ object Reports {
                 Build.MANUFACTURER.orEmpty(),
             )?.let { add(pair("harmonyos", it)) }
             add(pair("battery saver", onOff(power?.isPowerSaveMode == true)))
+            // Whether Android lists Assist while it's off (#931, #892); the Play build always does.
+            if (!BuildConfig.PLAY) {
+                add(
+                    pair(
+                        "assist listing",
+                        when {
+                            app.nectarlink.android.mirror.AssistListing.isAlwaysListed(context) -> "always"
+                            app.nectarlink.android.mirror.AssistListing.hidden(context) -> "hidden"
+                            else -> "listed"
+                        },
+                    ),
+                )
+            }
             if (Build.VERSION.SDK_INT >= 28) {
                 val bucket = context.getSystemService(UsageStatsManager::class.java)?.appStandbyBucket
                 add(pair("standby bucket", bucketName(bucket)))
@@ -97,6 +113,15 @@ object Reports {
             extra = extra,
             checks = checks,
         )
+    }
+
+    /**
+     * The runtime permissions a report says are granted or not on Android [sdk], by check
+     * name. Only ones the app declares: Android never grants one it doesn't, so a check
+     * of it would say "denied" on every phone.
+     */
+    internal fun permissionChecks(sdk: Int): List<Pair<String, String>> = buildList {
+        if (sdk >= 33) add("post_notifications" to Manifest.permission.POST_NOTIFICATIONS)
     }
 
     /** A paired PC as far as the phone knows it: what it shared when pairing. */
@@ -165,6 +190,9 @@ object Reports {
                     reportThread(followed.rid, answers.first, answers.second)?.lastOrNull()?.who == "you"
                 if (ownReply) return@runCatching
                 val latest = answers?.let { (s, b) -> reportLatestAnswer(followed.rid, s, b) }
+                // A comment from someone outside the project isn't announced:
+                // its text never shows in the app.
+                if (notice is app.nectarlink.core.ReportNotice.Replied && answers?.first?.toInt() == 200 && latest == null) return@runCatching
                 ReportNotices.show(context, notice, followed.rid, latest, conversation?.canReply == true)
             }
         }
@@ -197,6 +225,8 @@ object Reports {
 
     fun setDailyCount(context: Context, on: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_DAILY_COUNT, on).apply()
+        // Off: the install's count ID goes, so turning it on again makes a new one.
+        if (!on) runCatching { dailyCountForget() }
     }
 
     /**
@@ -209,12 +239,17 @@ object Reports {
 
     /**
      * Sends today's count (`nectarlink_core::diag::usage`) once a day: version, Android version
-     * and phone model, and how features did yesterday. No ID. Blocking.
+     * and phone model, how features did yesterday, and the install's count ID: random, made
+     * the first time a count goes (only while it's on), and sent nowhere else. Blocking.
      */
     private fun dailyCount(context: Context) {
         // Debug builds and test runs aren't installs.
         if (BuildConfig.DEBUG) return
-        if (!dailyCountOn(context)) return
+        if (!dailyCountOn(context)) {
+            // Off (the F-Droid build's default): no count ID is kept.
+            runCatching { dailyCountForget() }
+            return
+        }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (firstCountWaits(BuildConfig.PLAY, prefs.getBoolean(KEY_DAILY_COUNT_STARTED, false))) {
             // Noted as sent today, so it's due tomorrow.

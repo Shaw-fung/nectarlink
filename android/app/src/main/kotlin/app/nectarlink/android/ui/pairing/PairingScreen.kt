@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package app.nectarlink.android.ui.pairing
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -35,7 +37,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -54,9 +56,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import app.nectarlink.android.R
 import app.nectarlink.android.core.CoreState
+import app.nectarlink.android.core.LocalNetwork
 import app.nectarlink.android.core.PairingState
+import app.nectarlink.android.ui.home.openAppDetailsSettings
 import app.nectarlink.android.ui.icons.NectarIconSize
 import app.nectarlink.android.ui.icons.NectarIcons
 import app.nectarlink.android.ui.theme.LocalAppFonts
@@ -129,9 +134,12 @@ fun PairingScreen(
     var showCodeLink by remember { mutableStateOf<String?>(null) }
     val pairing = state.pairing
     val reducedMotion = LocalReducedMotion.current
-    DisposableEffect(Unit) {
+    // While the screen shows, not while it's composed: left open behind the
+    // home screen or with the screen off, it kept the Wi-Fi multicast lock
+    // and asked the network who's there every 0.7 s all night.
+    LifecycleStartEffect(Unit) {
         actions.visible(true)
-        onDispose { actions.visible(false) }
+        onStopOrDispose { actions.visible(false) }
     }
 
     LaunchedEffect(showing) {
@@ -506,9 +514,29 @@ private fun PairingAnimatedContent(
                 modifier = nonIdleModifier,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Outcome(false, failureText(current.failure))
+                // Without Android 17's local network permission no PC can be
+                // reached, and every try fails as unreachable: say why and
+                // offer the permission instead of blaming the network (#1204).
+                val context = LocalContext.current
+                var localNetwork by remember { mutableStateOf(LocalNetwork.granted(context)) }
+                val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                    localNetwork = granted
+                    if (!granted) openAppDetailsSettings(context)
+                }
+                val blocked = current.failure == PairingFailure.Unreachable && !localNetwork
+                Outcome(
+                    false,
+                    if (blocked) stringResource(R.string.local_network_text) else failureText(current.failure),
+                )
                 Spacer(Modifier.height(16.dp))
-                Button(onClick = actions::reset) { Text(stringResource(R.string.action_try_again)) }
+                if (blocked) {
+                    Button(onClick = { ask.launch(LocalNetwork.PERMISSION) }) {
+                        Text(stringResource(R.string.action_allow))
+                    }
+                    TextButton(onClick = actions::reset) { Text(stringResource(R.string.action_try_again)) }
+                } else {
+                    Button(onClick = actions::reset) { Text(stringResource(R.string.action_try_again)) }
+                }
             }
         }
     }

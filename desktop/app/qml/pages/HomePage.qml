@@ -575,6 +575,8 @@ Item {
         required property bool charging
         required property string batteryPlugged
         required property int batteryFullIn
+        required property int batteryUnplugAt
+        required property int batteryPlugInAt
         required property int cellBars
         required property string cellType
         required property int wifiBars
@@ -1181,15 +1183,18 @@ Item {
                                 wifiBars: home.wifiBars
                                 battery: home.battery
                                 charging: home.charging
-                                // Only when charging or low: never the battery text again.
-                                statusText: {
-                                    if (home.charging) {
-                                        const eta = page.formatChargeEta(home.batteryFullIn)
-                                        return eta.length > 0 ? eta : qsTr("Charging")
-                                    }
-                                    if (home.battery <= 20)
-                                        return qsTr("Low")
-                                    return ""
+                                // Only when charging, at the phone's own limit or low:
+                                // never the battery text again.
+                                statusText: batteryPill.text
+
+                                BatteryPillText {
+                                    id: batteryPill
+                                    battery: home.battery
+                                    charging: home.charging
+                                    plugged: home.batteryPlugged.length > 0
+                                    chargeEta: page.formatChargeEta(home.batteryFullIn)
+                                    unplugAt: home.batteryUnplugAt
+                                    plugInAt: home.batteryPlugInAt
                                 }
                             }
 
@@ -1699,6 +1704,7 @@ Item {
                     width: parent.width
                     media: home.media
                     active: !arrange.playerInDevice
+                    ownCard: true
                     expanded: nowPlayingFrame.size === "l" || Preferences.mediaLayout === "full"
                     listMaxRows: nowPlayingFrame.size === "s" ? 2 : 4
                     phoneVolume: phoneControls.state ? phoneControls.state.volume : 65
@@ -2052,6 +2058,20 @@ Item {
                                 event.accepted = true
                                 return
                             }
+                            // Enter sends messages (#1191): as in a mirroring window, a plain
+                            // Enter presses the app's Send; with Shift or Ctrl, a new line.
+                            if (Preferences.enterSends && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                                    && !(event.modifiers & Qt.AltModifier)) {
+                                if (event.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) {
+                                    Mirror.keyboardText(home.deviceId, "\n")
+                                    typeOnPhoneCard.sentKey("enter")
+                                } else {
+                                    Mirror.keyboardPress(home.deviceId, "send")
+                                    typeOnPhoneCard.sentKey("send")
+                                }
+                                event.accepted = true
+                                return
+                            }
                             let keyName = ""
                             switch (event.key) {
                             case Qt.Key_Return:
@@ -2273,7 +2293,7 @@ Item {
                                 visible: homeRank >= 0 && homeRank < feed.limit
                                 height: visible ? implicitHeight : 0
                                 canOpenApp: home.feature("mirroring.app_windows").state === "available" && app.length > 0
-                                onOpenAppRequested: Mirror.startApp(deviceId, app, appName.length > 0 ? appName : app)
+                                onOpenAppRequested: Mirror.startAppFromNotification(deviceId, app, appName.length > 0 ? appName : app, key)
                                 onOptionsRequested: appSheet.openFor(app, appName, title, text)
                                 onImageClicked: (url) => imagePreviewSheet.openFor(url, title.length > 0 ? title : appName)
                             }

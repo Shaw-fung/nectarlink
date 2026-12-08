@@ -131,18 +131,47 @@
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
+        <!-- File managers that show a folder, for received files (#1162,
+             files/ReceivedFolder.kt). -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="vnd.android.document/directory" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="vnd.android.document/directory" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="resource/folder" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="resource/folder" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="inode/directory" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="inode/directory" />
+        </intent>
     </queries>
 
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false" />
 
+    <!-- The name is written out, not a string resource: Play Protect and some
+         installers show an APK's label without loading its resources, and then
+         fell back to the class name below. -->
     <application
         android:name=".NectarlinkApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
+        android:label="NectarLink"
         android:localeConfig="@xml/locales_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.Nectarlink">
@@ -163,6 +192,10 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nectarlink" android:host="pair" />
+            </intent-filter>
+            <!-- Long-pressing a Quick Settings tile (Send clipboard) opens the app. -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
             </intent-filter>
         </activity>
 
@@ -216,6 +249,11 @@
 
         <receiver
             android:name=".notifications.PcNotificationPoster$DismissReceiver"
+            android:exported="false" />
+
+        <!-- Snooze 15 min and Dismiss on the phone's own charging limit alerts (#1219). -->
+        <receiver
+            android:name=".notifications.PhoneBatteryAlerts$ActionReceiver"
             android:exported="false" />
 
         <!-- Reconnects after the phone restarts or NectarLink updates. -->

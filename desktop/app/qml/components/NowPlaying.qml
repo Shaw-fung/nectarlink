@@ -99,20 +99,32 @@ Card {
     readonly property bool plain: Preferences.mediaSolidColour
 
     // Default layout (#1106): compact, extra controls without volume, or full.
-    // Users can expand/collapse at any time with the header chevron.
+    // `expanded` is what the card opens to: the layout, or the parent's own
+    // binding (Home opens the player on a large card). The header chevron
+    // flips what shows until that or the layout changes again, and never
+    // writes `expanded`, so the parent's binding keeps working.
     property bool expanded: Preferences.mediaLayout === "full"
-    readonly property bool controlsOnly: !expanded && Preferences.mediaLayout === "controls"
-    readonly property bool showExpandedControls: expanded || controlsOnly
-    readonly property bool showVolumeBar: expanded
+    // The chevron's choice, or null to follow `expanded`.
+    property var expandedChoice: null
+    readonly property bool expandedShown: expandedChoice !== null ? expandedChoice : expanded
+    function toggleExpanded() {
+        expandedChoice = !expandedShown
+    }
+    onExpandedChanged: expandedChoice = null
     Connections {
         target: Preferences
         function onMediaLayoutChanged() {
-            card.expanded = Preferences.mediaLayout === "full"
+            card.expandedChoice = null
         }
     }
+    readonly property bool controlsOnly: !expandedShown && Preferences.mediaLayout === "controls"
+    readonly property bool showExpandedControls: expandedShown || controlsOnly
+    readonly property bool showVolumeBar: expandedShown
     // Floating surfaces (such as the tray flyout) keep rendering even when unactivated.
     property bool alwaysActive: false
-    padding: showExpandedControls ? 14 : 12
+    // Bare (#1172): the player is the whole content of its own Now playing
+    // card, so it lines up with the card's title instead of insetting again.
+    padding: bare ? 0 : (showExpandedControls ? 14 : 12)
     radius: embeddedInHero ? 22 : Theme.radiusLg
 
     readonly property bool windowShown: Window.window !== null
@@ -133,10 +145,14 @@ Card {
     Accessible.role: Accessible.Grouping
     Accessible.name: trackSummary
 
-    color: embeddedInHero
+    // Inside the phone card it's a glass panel on the hero colours; on its own
+    // card (bare) it takes that card's surface and paints nothing behind itself.
+    color: bare
+        ? "transparent"
+        : embeddedInHero
         ? Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, Theme.glass ? (Theme.dark ? 0.46 : 0.56) : (Theme.dark ? 0.52 : 0.68))
         : Theme.cardColor
-    border.width: embeddedInHero ? (Theme.glass ? 1 : 0) : (Theme.graphite || Theme.ambientBlurActive ? 1 : 0)
+    border.width: bare ? 0 : embeddedInHero ? (Theme.glass ? 1 : 0) : (Theme.graphite || Theme.ambientBlurActive ? 1 : 0)
     border.color: embeddedInHero
         ? Qt.rgba(1, 1, 1, Theme.dark ? 0.10 : 0.34)
         : Theme.cardBorder
@@ -157,7 +173,9 @@ Card {
         height: card.height
         z: 0
         objectName: "cardArtBackdrop"
-        visible: card.art.length > 0 && cardArtBg.status === Image.Ready && !Theme.graphite && !card.plain
+        // Not on a bare player: the glow would draw a second, tinted card
+        // inside the one it sits on.
+        visible: card.art.length > 0 && cardArtBg.status === Image.Ready && !Theme.graphite && !card.plain && !card.bare
         opacity: Theme.dark ? 0.38 : 0.26
         Behavior on opacity { enabled: !Theme.reduceMotion; NumberAnimation { duration: 320 } }
 
@@ -288,19 +306,27 @@ Card {
         }
     }
 
+    function wheelSource(dx) {
+        if (dx <= -30)
+            card.switchSource("local")
+        else if (dx >= 30)
+            card.switchSource("phone")
+    }
+
+    // A sideways wheel, or Shift with the wheel, switches the source. A plain
+    // turn isn't taken (a WheelHandler stops every event it wants), so the
+    // page under the card keeps scrolling.
+    WheelHandler {
+        enabled: card.sourceSwitch
+        orientation: Qt.Horizontal
+        acceptedDevices: PointerDevice.TouchPad | PointerDevice.Mouse
+        onWheel: (event) => card.wheelSource(event.angleDelta.x)
+    }
     WheelHandler {
         enabled: card.sourceSwitch
         acceptedDevices: PointerDevice.TouchPad | PointerDevice.Mouse
-        onWheel: (event) => {
-            const dx = event.angleDelta.x !== 0 ? event.angleDelta.x : ((event.modifiers & Qt.ShiftModifier) ? event.angleDelta.y : 0)
-            if (dx <= -30) {
-                card.switchSource("local")
-                event.accepted = true
-            } else if (dx >= 30) {
-                card.switchSource("phone")
-                event.accepted = true
-            }
-        }
+        acceptedModifiers: Qt.ShiftModifier
+        onWheel: (event) => card.wheelSource(event.angleDelta.y)
     }
 
     Item {
@@ -350,6 +376,15 @@ Card {
             // over the app name and the buttons.
             readonly property real room: width - rightHeaderActions.width - 6
             readonly property real iconPill: Theme.iconXs * 2 + 24 + 2 + 6
+            // With every button showing, a narrow player cut the Phone / PC
+            // switch off under them (#1207): the two extras (Play on phone and
+            // the artwork colours) step aside first. From fixed sizes only, so
+            // it never depends on the widths it changes.
+            readonly property real keptActions: 34
+                + (card.canOpenSourceApp && Preferences.mediaShowOpenApp ? 34 : 0)
+                + (card.canList ? 34 : 0)
+            readonly property bool extrasStepAside: card.sourceSwitch
+                && width - keptActions - 6 < eqBars.width + 6 + iconPill + 2 * 34
             readonly property bool sourceWords: !card.sourceSwitch
                 || room >= eqBars.width + 6 + iconPill + phoneSegLabel.implicitWidth + pcSegLabel.implicitWidth + 8 + 6 + 48
 
@@ -389,6 +424,7 @@ Card {
                 // Single source badge OR interactive dual-source segmented pill ([Phone | This PC])
                 Rectangle {
                     id: sourcePill
+                    objectName: "sourcePill"
                     anchors.verticalCenter: parent.verticalCenter
                     height: 24
                     width: card.sourceSwitch ? dualSourceRow.implicitWidth + 6 : singleSourceRow.implicitWidth + 12
@@ -537,6 +573,7 @@ Card {
 
             Row {
                 id: rightHeaderActions
+                objectName: "headerActions"
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 2
@@ -554,7 +591,8 @@ Card {
 
                 // Play on phone: this PC's player, on the phone (streamed, or in the service's app).
                 IconButton {
-                    visible: card.isLocalPc && MediaList.playOnPhoneName !== ""
+                    objectName: "playOnPhoneBtn"
+                    visible: card.isLocalPc && MediaList.playOnPhoneName !== "" && !headerBar.extrasStepAside
                     width: 32; height: 32
                     iconSize: Theme.iconMd
                     iconPath: Icons.phone
@@ -566,7 +604,7 @@ Card {
                 // Kept with Plain Now playing only while the Artwork colours are on, to turn them off.
                 IconButton {
                     objectName: "artworkSyncBtn"
-                    visible: !Theme.graphite && (!card.plain || Theme.isArtworkSeed)
+                    visible: !Theme.graphite && (!card.plain || Theme.isArtworkSeed) && !headerBar.extrasStepAside
                     width: 32; height: 32
                     iconSize: Theme.iconMd
                     tonal: Theme.isArtworkSeed
@@ -598,12 +636,12 @@ Card {
                     objectName: "expandMediaBtn"
                     width: 32; height: 32
                     iconSize: Theme.iconMd
-                    iconPath: card.expanded ? Icons.chevronUp : Icons.chevronDown
+                    iconPath: card.expandedShown ? Icons.chevronUp : Icons.chevronDown
                     iconColor: Theme.surfaceContentVariant
                     label: Preferences.mediaLayout === "controls"
-                        ? (card.expanded ? qsTr("Hide volume") : qsTr("Show volume"))
-                        : (card.expanded ? qsTr("Compact player") : qsTr("More controls"))
-                    onClicked: card.expanded = !card.expanded
+                        ? (card.expandedShown ? qsTr("Hide volume") : qsTr("Show volume"))
+                        : (card.expandedShown ? qsTr("Compact player") : qsTr("More controls"))
+                    onClicked: card.toggleExpanded()
                 }
             }
         }
@@ -806,12 +844,12 @@ Card {
                 Accessible.role: Accessible.Button
                 Accessible.name: card.canOpenSourceApp
                     ? card.openAppLabel
-                    : (card.expanded ? qsTr("Compact player") : qsTr("More controls"))
-                Accessible.onPressAction: card.canOpenSourceApp ? card.openSourceApp() : (card.expanded = !card.expanded)
+                    : (card.expandedShown ? qsTr("Compact player") : qsTr("More controls"))
+                Accessible.onPressAction: card.canOpenSourceApp ? card.openSourceApp() : card.toggleExpanded()
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                 TapHandler {
                     gesturePolicy: TapHandler.ReleaseWithinBounds
-                    onTapped: card.canOpenSourceApp ? card.openSourceApp() : (card.expanded = !card.expanded)
+                    onTapped: card.canOpenSourceApp ? card.openSourceApp() : card.toggleExpanded()
                 }
             }
 

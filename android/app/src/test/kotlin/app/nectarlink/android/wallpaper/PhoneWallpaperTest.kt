@@ -136,4 +136,33 @@ class PhoneWallpaperTest {
         assertEquals(780, maxOf(PhoneWallpaper.MAX_WIDTH, PhoneWallpaper.MAX_HEIGHT))
         assertEquals("wallpaper.send", PhoneWallpaper.CAPABILITY)
     }
+
+    @Test
+    fun `colour reports with the same wallpaper read it again only now and then`() {
+        val fallback = PhoneWallpaper.COLORS_FALLBACK_MS
+        // The first report always counts.
+        assertTrue(PhoneWallpaper.colorsChangeCounts(7, null, 1_000L, 0L))
+        // The same wallpaper reported again and again, as some phones do: ignored...
+        assertFalse(PhoneWallpaper.colorsChangeCounts(7, 7, 2_000L, 1_000L))
+        assertFalse(PhoneWallpaper.colorsChangeCounts(7, 7, fallback, 1_000L))
+        // ...until the fallback has passed.
+        assertTrue(PhoneWallpaper.colorsChangeCounts(7, 7, 1_000L + fallback, 1_000L))
+        // A new wallpaper counts at once.
+        assertTrue(PhoneWallpaper.colorsChangeCounts(8, 7, 2_000L, 1_000L))
+        // An ID the phone won't give only counts at the fallback pace.
+        assertFalse(PhoneWallpaper.colorsChangeCounts(null, 7, 2_000L, 1_000L))
+        assertTrue(PhoneWallpaper.colorsChangeCounts(null, null, 1_000L + fallback, 1_000L))
+    }
+
+    @Test
+    fun `watching starts from the wallpaper already there`() {
+        val fallback = PhoneWallpaper.COLORS_FALLBACK_MS
+        // start() notes wallpaper 7 at 5 s: the first report, same wallpaper, isn't a change.
+        assertFalse(PhoneWallpaper.colorsChangeCounts(7, 7, 5_200L, 5_000L))
+        // A new one still counts at once, and the same one at the fallback pace.
+        assertTrue(PhoneWallpaper.colorsChangeCounts(8, 7, 5_200L, 5_000L))
+        assertTrue(PhoneWallpaper.colorsChangeCounts(7, 7, 5_000L + fallback, 5_000L))
+        // No ID at the start: reports without one wait for the fallback too.
+        assertFalse(PhoneWallpaper.colorsChangeCounts(null, null, 5_200L, 5_000L))
+    }
 }

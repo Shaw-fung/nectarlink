@@ -19,8 +19,8 @@ use nectarlink_core::{DeviceId, Error, FeatureState, LinkState, PhoneToggleValue
 
 use crate::{
     core_host,
+    platform::{self, tray},
     state::{Changes, CoreStatus},
-    win::{self, tray},
 };
 
 #[cxx_qt::bridge]
@@ -130,10 +130,11 @@ pub mod qobject {
         #[qproperty(QString, wake_adapter)]
         /// `"enabled"`, `"disabled"`, `"unknown"`, or `"none"`.
         #[qproperty(QString, wake_state)]
-        /// True when `wake_adapter` is wired Ethernet, false for Wi-Fi or none.
-        #[qproperty(bool, wake_wired)]
         /// Running under the Niri compositor, where an idle Island still takes clicks.
         #[qproperty(bool, on_niri)]
+        /// Running on Wayland with wlr-layer-shell support compiled in, plugin
+        /// present, and `zwlr_layer_shell_v1` advertised by the compositor.
+        #[qproperty(bool, layer_shell_supported)]
         /// Selected navigation page and device index, kept in Rust across tray
         /// unloads so the window can be destroyed in the background.
         #[qproperty(QString, current_page)]
@@ -161,11 +162,9 @@ pub mod qobject {
         /// Continuity Camera state (in-flight request and fallback paste prompt).
         #[qproperty(bool, continuity_camera_busy)]
         #[qproperty(QString, continuity_camera_status)]
-        #[qproperty(QString, continuity_camera_mode)]
         #[qproperty(bool, continuity_paste_prompt_visible)]
         #[qproperty(QString, continuity_paste_prompt_title)]
         #[qproperty(QString, continuity_paste_prompt_body)]
-        #[qproperty(QString, continuity_paste_target_name)]
         /// Command Palette state and latest open latency measurement.
         #[qproperty(bool, command_palette_open)]
         #[qproperty(QString, command_palette_results)]
@@ -192,10 +191,6 @@ pub mod qobject {
         #[qproperty(bool, edge_drop_open_on_device)]
         #[qproperty(i32, edge_drop_file_count)]
         #[qproperty(QString, edge_drop_phone_name)]
-        /// Pre-encoded QR code path and module size for the Android release APK link.
-        #[qproperty(QString, apk_qr_path)]
-        #[qproperty(i32, apk_qr_size)]
-        #[qproperty(QString, apk_qr_svg)]
         /// In-app Features Guide reader sheet state and markdown/plain text body.
         #[qproperty(bool, guide_doc_open)]
         #[qproperty(QString, guide_doc_title)]
@@ -285,9 +280,6 @@ pub mod qobject {
         #[qinvokable]
         fn set_menu_bar_panel_shown(self: &AppController, shown: bool);
 
-        /// Toggles the slide-out Shelf panel at the screen edge without stealing focus.
-        #[qinvokable]
-        fn toggle_shelf(self: Pin<&mut AppController>);
         /// Hides the Shelf panel and releases its cached items.
         #[qinvokable]
         fn close_shelf(self: Pin<&mut AppController>);
@@ -297,6 +289,10 @@ pub mod qobject {
         /// Applies Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` to the Shelf window.
         #[qinvokable]
         fn style_shelf_window(self: &AppController);
+        /// Sends what's dropped on the Shelf to this paired device from now on,
+        /// remembered on this PC (#1167).
+        #[qinvokable]
+        fn set_shelf_device(self: Pin<&mut AppController>, device: &QString);
         /// Closes the tray media flyout. `from_focus_loss` prevents an immediate
         /// tray click from reopening the flyout that focus loss just closed.
         #[qinvokable]
@@ -762,8 +758,8 @@ pub struct AppControllerRust {
     laser_y: f32,
     wake_adapter: QString,
     wake_state: QString,
-    wake_wired: bool,
     on_niri: bool,
+    layer_shell_supported: bool,
     current_page: QString,
     current_device: i32,
     pending_dial: QString,
@@ -776,11 +772,9 @@ pub struct AppControllerRust {
     device_badges: QString,
     continuity_camera_busy: bool,
     continuity_camera_status: QString,
-    continuity_camera_mode: QString,
     continuity_paste_prompt_visible: bool,
     continuity_paste_prompt_title: QString,
     continuity_paste_prompt_body: QString,
-    continuity_paste_target_name: QString,
     command_palette_open: bool,
     command_palette_results: QString,
     command_palette_open_ms: f64,
@@ -806,9 +800,6 @@ pub struct AppControllerRust {
     edge_drop_open_on_device: bool,
     edge_drop_file_count: i32,
     edge_drop_phone_name: QString,
-    apk_qr_path: QString,
-    apk_qr_size: i32,
-    apk_qr_svg: QString,
     guide_doc_open: bool,
     guide_doc_title: QString,
     guide_doc_body: QString,
@@ -820,7 +811,7 @@ pub struct AppControllerRust {
     tray: Option<tray::Tray>,
     /// The media tray icon (#911), while it's turned on.
     #[cfg(any(windows, target_os = "linux"))]
-    media_tray: Option<win::media_tray::MediaTray>,
+    media_tray: Option<platform::media_tray::MediaTray>,
     /// Now playing was opened from the media tray icon, so it goes next to
     /// that icon instead of the main one.
     #[cfg(windows)]
@@ -854,7 +845,7 @@ fn why_no_unlock(node: &nectarlink_core::Node, peer: DeviceId) -> Option<&'stati
 fn why_no_unlock(node: &nectarlink_core::Node, peer: DeviceId) -> Option<&'static str> {
     if !node.peer_offers(peer, nectarlink_core::linux_unlock::KEY) {
         Some("phone")
-    } else if !crate::win::phone_unlock::available() {
+    } else if !crate::platform::phone_unlock::available() {
         Some("linux_setup")
     } else {
         None
@@ -895,7 +886,7 @@ pub fn install_update_in_background() {
         object.as_mut().set_update_progress(-1.0);
         object.as_mut().set_update_status(QString::from(&tr!("App", "Downloading the update…")));
         let qt = object.qt_thread();
-        std::thread::spawn(move || {
+        let spawned = nectarlink_core::threads::spawn("update-install", move || {
             let progress_qt = qt.clone();
             // A panic would leave the update busy until a restart: it's a failure.
             let result = std::panic::catch_unwind(move || {
@@ -930,6 +921,12 @@ pub fn install_update_in_background() {
                 }
             });
         });
+        if spawned.is_none() {
+            object.as_mut().set_update_busy(false);
+            object.as_mut().set_update_progress(-1.0);
+            object.as_mut().set_update_status(QString::default());
+            object.toast(QString::from(&tr!("App", "The update couldn't be installed. Try again.")));
+        }
     });
     if started.is_err() {
         tracing::warn!("can't start the update");
@@ -994,7 +991,7 @@ fn popup_menu_at(owner: &str, x: i32, y: i32, items: &[Option<String>]) -> Optio
     #[cfg(windows)]
     {
         let _ = (owner, x, y);
-        crate::win::tray::popup_menu_at_cursor(items)
+        crate::platform::tray::popup_menu_at_cursor(items)
     }
     #[cfg(not(windows))]
     {
@@ -1224,6 +1221,55 @@ pub(crate) fn describe(error: &Error) -> String {
     }
 }
 
+/// Whether `device` is connected over Bluetooth only, which carries light
+/// messages and refuses the rest (#1220).
+pub(crate) fn on_bluetooth(device: DeviceId) -> bool {
+    core_host::host().hub.read(|s| {
+        s.devices.iter().any(|d| {
+            d.id == device
+                && matches!(
+                    d.link,
+                    LinkState::Online { path: nectarlink_core::ConnectionPath::Bluetooth, .. }
+                )
+        })
+    })
+}
+
+/// Why a device on Bluetooth refused something.
+pub(crate) fn needs_network() -> String {
+    tr!(
+        "Errors",
+        "That needs Wi-Fi or a cable. Bluetooth carries notifications, texts, calls, clipboard text and quick settings."
+    )
+}
+
+/// [`describe`] for a command to `device`: one it refused over Bluetooth says
+/// so, rather than that its app is too old.
+pub(crate) fn describe_for(device: DeviceId, error: &Error) -> String {
+    if matches!(error, Error::Unsupported) && on_bluetooth(device) {
+        needs_network()
+    } else {
+        describe(error)
+    }
+}
+
+/// Finds out whether this copy updates itself (on Linux, by asking the package
+/// managers), away from the GUI thread, and tells Settings.
+fn spawn_update_support_refresh(qt: CxxQtThread<qobject::AppController>) {
+    core_host::host().runtime.spawn_blocking(move || {
+        let can_update = crate::updater::can_update();
+        let note = crate::updater::external_update_note();
+        let _ = qt.queue(move |mut object| {
+            if *object.can_update() != can_update {
+                object.as_mut().set_can_update(can_update);
+            }
+            if let Some(note) = note {
+                object.as_mut().set_update_status(QString::from(&note));
+            }
+        });
+    });
+}
+
 fn spawn_data_retention_refresh(qt: CxxQtThread<qobject::AppController>) {
     core_host::host().runtime.spawn_blocking(move || {
         let summary = compute_data_retention_json();
@@ -1236,10 +1282,22 @@ fn spawn_data_retention_refresh(qt: CxxQtThread<qobject::AppController>) {
     });
 }
 
+fn layer_shell_available() -> bool {
+    #[cfg(all(target_os = "linux", linux_layer_shell))]
+    {
+        super::native::ffi::linux_layer_shell_ready() && crate::platform::compositor_supports_layer_shell()
+    }
+    #[cfg(not(all(target_os = "linux", linux_layer_shell)))]
+    {
+        false
+    }
+}
+
 impl cxx_qt::Initialize for qobject::AppController {
     fn initialize(mut self: Pin<&mut Self>) {
         self.as_mut().set_version(QString::from(env!("CARGO_PKG_VERSION")));
         self.as_mut().set_on_niri(cfg!(target_os = "linux") && std::env::var_os("NIRI_SOCKET").is_some());
+        self.as_mut().set_layer_shell_supported(layer_shell_available());
         self.as_mut().set_notifications_paused(crate::notifications::paused());
         self.as_mut()
             .set_whats_new_pending(nectarlink_core::whats_new::pending(&crate::core_host::host().data_dir));
@@ -1251,10 +1309,17 @@ impl cxx_qt::Initialize for qobject::AppController {
                 cxx_qt::ConnectionType::QueuedConnection,
             )
             .release();
-        self.as_mut().set_can_update(crate::updater::can_update());
+        // On Linux, whether this copy updates itself takes a package manager
+        // query: until it's answered, off this thread, it's taken to update.
+        let can_update = crate::updater::can_update_known();
+        self.as_mut().set_can_update(can_update.unwrap_or(true));
         self.as_mut().set_can_install_unattended(crate::updater::can_install_unattended());
-        if let Some(note) = crate::updater::external_update_note() {
-            self.as_mut().set_update_status(QString::from(&note));
+        if can_update.is_some() {
+            if let Some(note) = crate::updater::external_update_note() {
+                self.as_mut().set_update_status(QString::from(&note));
+            }
+        } else {
+            spawn_update_support_refresh(self.qt_thread());
         }
         self.as_mut().set_update_checked_at(crate::updater::last_checked() as f64);
         // Nothing downloading yet (0 would show an empty bar).
@@ -1265,16 +1330,6 @@ impl cxx_qt::Initialize for qobject::AppController {
         self.as_mut().set_data_retention_summary(QString::default());
         self.as_mut().set_localsend_peers_json(QString::from("[]"));
         self.as_mut().set_shelf_items(QString::default());
-        if let Ok(qr) = crate::qr::encode("https://github.com/thtbee/nectarlink/releases/latest") {
-            let svg = format!(
-                "data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {size} {size}\" shape-rendering=\"crispEdges\"><rect width=\"{size}\" height=\"{size}\" fill=\"white\"/><path d=\"{path}\" fill=\"black\"/></svg>",
-                size = qr.size,
-                path = qr.path
-            );
-            self.as_mut().set_apk_qr_path(QString::from(&qr.path));
-            self.as_mut().set_apk_qr_size(qr.size as i32);
-            self.as_mut().set_apk_qr_svg(QString::from(&svg));
-        }
         let initial_phone_colors = core_host::host().hub.read(|s| phone_colors_json(&s.devices));
         self.as_mut().set_phone_colors(QString::from(&initial_phone_colors));
         self.as_mut().refresh_appearance();
@@ -1484,6 +1539,16 @@ fn on_media_tray_event(qt: &CxxQtThread<qobject::AppController>, event: crate::m
         other => other,
     };
     let Some(player) = crate::media::current_player() else { return };
+    // This PC's player plays or pauses by what its session says now, not
+    // what it last said (#1157).
+    let play_pause = matches!(
+        item,
+        Event::Click(TrayClickAction::PlayPause) | Event::Menu(crate::media_tray::MenuCommand::PlayPause)
+    );
+    if play_pause && player.device == crate::media::LOCAL_DEVICE {
+        crate::media::toggle_play_pause(player);
+        return;
+    }
     let now = NowPlaying::from_view(&player, None);
     let action = match item {
         Event::Click(click) => click_action(Some(&now), click),
@@ -1558,10 +1623,9 @@ fn dispatch_jump_task(qt: &CxxQtThread<qobject::AppController>, action: String) 
         }
         // Test hooks for screenshot automation; debug builds only.
         "open-home" if cfg!(debug_assertions) => {
-            let dir = &core_host::host().data_dir;
-            let mut st = crate::settings::Settings::load(dir);
-            st.walkthrough_completed = true;
-            let _ = st.save(dir);
+            let _ = crate::settings::Settings::update(&core_host::host().data_dir, |st| {
+                st.walkthrough_completed = true;
+            });
             core_host::host().hub.changed(Changes::PREFS);
             object.as_mut().set_current_page(QString::from("home"));
             object.activate_requested();
@@ -1589,11 +1653,10 @@ fn dispatch_jump_task(qt: &CxxQtThread<qobject::AppController>, action: String) 
         }
         s if cfg!(debug_assertions) && s.starts_with("walkthrough-step:") => {
             if let Ok(step) = s["walkthrough-step:".len()..].parse::<u8>() {
-                let dir = &core_host::host().data_dir;
-                let mut st = crate::settings::Settings::load(dir);
-                st.walkthrough_completed = false;
-                st.walkthrough_step = step.min(6);
-                let _ = st.save(dir);
+                let _ = crate::settings::Settings::update(&core_host::host().data_dir, |st| {
+                    st.walkthrough_completed = false;
+                    st.walkthrough_step = step.min(6);
+                });
                 core_host::host().hub.changed(Changes::PREFS);
                 object.activate_requested();
             }
@@ -1613,8 +1676,6 @@ fn dispatch_jump_task(qt: &CxxQtThread<qobject::AppController>, action: String) 
         // Test hook for screenshots and theme checks; debug builds only.
         s if cfg!(debug_assertions) && s.starts_with("theme:") => {
             let mode = &s["theme:".len()..];
-            let dir = &core_host::host().data_dir;
-            let mut st = crate::settings::Settings::load(dir);
             // `<theme>` or `<theme>-dark` / `<theme>-light`; plain "graphite" is dark.
             use crate::settings::{ColorMode, Theme};
             let (name, color) = match mode.rsplit_once('-') {
@@ -1622,10 +1683,11 @@ fn dispatch_jump_task(qt: &CxxQtThread<qobject::AppController>, action: String) 
                 Some((name, "light")) => (name, Some(ColorMode::Light)),
                 _ => (mode, None),
             };
-            st.theme = Theme::parse(name);
-            st.color_mode =
-                color.unwrap_or(if name == "graphite" { ColorMode::Dark } else { ColorMode::Light });
-            let _ = st.save(dir);
+            let _ = crate::settings::Settings::update(&core_host::host().data_dir, |st| {
+                st.theme = Theme::parse(name);
+                st.color_mode =
+                    color.unwrap_or(if name == "graphite" { ColorMode::Dark } else { ColorMode::Light });
+            });
             core_host::host().hub.changed(Changes::PREFS);
             object.activate_requested();
         }
@@ -1726,7 +1788,7 @@ fn on_tray_event(qt: &CxxQtThread<qobject::AppController>, event: tray::TrayEven
         tray::TrayEvent::Resumed => {
             tracing::info!("resumed from sleep; reconnecting");
             crate::pc_battery::wake();
-            crate::win::ble_beacon::wake();
+            crate::platform::ble_beacon::wake();
             if let Some(node) = core_host::node() {
                 core_host::spawn(async move { node.network_changed().await });
             }
@@ -1816,7 +1878,7 @@ fn open_player_app(qt: &CxxQtThread<qobject::AppController>, from_media_tray: bo
         PlayerApp::Pc { player_id, title } => {
             let qt = qt.clone();
             let _ = std::thread::Builder::new().name("open-player-app".into()).spawn(move || {
-                if !crate::win::media_sessions::open_app(&player_id, &title) {
+                if !crate::platform::media_sessions::open_app(&player_id, &title) {
                     show_now_playing(&qt, from_media_tray);
                 }
             });
@@ -1881,7 +1943,7 @@ fn accent_json(light: [u8; 3], dark: [u8; 3]) -> String {
 fn refresh_wallpaper_colors(qt: CxxQtThread<qobject::AppController>) {
     let generation = WALLPAPER_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let spawned = std::thread::Builder::new().name("wallpaper-colors".into()).spawn(move || {
-        let seed = win::wallpaper::seed();
+        let seed = platform::wallpaper::seed();
         tracing::debug!(seed = ?seed.map(|s| format!("#{:06X}", s.as_u32())), "wallpaper colors");
         let json = seed.map(|seed| crate::palette::scheme_json(seed).to_string());
         if WALLPAPER_GENERATION.load(Ordering::SeqCst) != generation {
@@ -2117,7 +2179,6 @@ impl qobject::AppController {
             laser,
             wake_adapter,
             wake_state,
-            wake_wired,
             waiting_count,
         ) = hub.read(|s| {
             let ringing =
@@ -2146,7 +2207,6 @@ impl qobject::AppController {
             let battery = tray_battery(&connected);
             let wake_adapter = s.wake.primary().map(|a| a.label.clone()).unwrap_or_default();
             let wake_state = s.wake.state_str();
-            let wake_wired = s.wake.primary().is_some_and(|a| a.wired);
             let phone_colors = phone_colors_json(&s.devices);
             let waiting_count = waiting_in_queue(s);
             (
@@ -2167,7 +2227,6 @@ impl qobject::AppController {
                 s.laser,
                 wake_adapter,
                 wake_state,
-                wake_wired,
                 waiting_count,
             )
         });
@@ -2229,7 +2288,6 @@ impl qobject::AppController {
         }
         self.as_mut().set_wake_adapter(QString::from(&wake_adapter));
         self.as_mut().set_wake_state(QString::from(wake_state));
-        self.as_mut().set_wake_wired(wake_wired);
         // Truncation is fine: QML only compares revisions for equality.
         self.as_mut().set_caps_revision(caps_version as i32);
         self.as_mut().set_phone_toggles_revision(toggles_version as i32);
@@ -2259,7 +2317,7 @@ impl qobject::AppController {
         let view = crate::media_tray::view(now.as_ref(), crate::settings::media_tray_keep());
         if self.rust().media_tray.is_none() {
             let qt = self.qt_thread();
-            match win::media_tray::MediaTray::create(move |event| on_media_tray_event(&qt, event)) {
+            match platform::media_tray::MediaTray::create(move |event| on_media_tray_event(&qt, event)) {
                 Ok(icon) => self.as_mut().rust_mut().media_tray = Some(icon),
                 Err(e) => {
                     tracing::debug!(error = %e, "no media tray icon");
@@ -2275,12 +2333,10 @@ impl qobject::AppController {
     fn refresh_continuity(mut self: Pin<&mut Self>) {
         let view = crate::continuity_camera::view();
         self.as_mut().set_continuity_camera_busy(view.busy);
-        self.as_mut().set_continuity_camera_mode(QString::from(&view.mode));
         self.as_mut().set_continuity_camera_status(QString::from(&view.status));
         self.as_mut().set_continuity_paste_prompt_visible(view.paste_prompt_visible);
         self.as_mut().set_continuity_paste_prompt_title(QString::from(&view.paste_prompt_title));
         self.as_mut().set_continuity_paste_prompt_body(QString::from(&view.paste_prompt_body));
-        self.as_mut().set_continuity_paste_target_name(QString::from(&view.paste_target_name));
     }
 
     fn refresh_palette(mut self: Pin<&mut Self>) {
@@ -2305,22 +2361,7 @@ impl qobject::AppController {
             s.localsend_peers = peers.clone();
             Changes::NONE
         });
-        let entries: Vec<serde_json::Value> = peers
-            .into_iter()
-            .map(|p| {
-                serde_json::json!({
-                    "id": p.id.to_string(),
-                    "alias": p.alias,
-                    "deviceModel": p.device_model.unwrap_or_default(),
-                    "deviceType": p.device_type,
-                    "fingerprint": p.fingerprint,
-                    "ip": p.ip,
-                    "port": p.port,
-                    "protocol": p.protocol,
-                })
-            })
-            .collect();
-        let json = serde_json::Value::Array(entries).to_string();
+        let json = localsend_peers_json(peers);
         self.as_mut().set_localsend_enabled(enabled);
         self.as_mut().set_localsend_receiving(receiving);
         self.as_mut().set_localsend_peers_json(QString::from(&json));
@@ -2344,12 +2385,12 @@ impl qobject::AppController {
     }
 
     fn refresh_appearance(mut self: Pin<&mut Self>) {
-        self.as_mut().set_system_dark(win::system_dark());
+        self.as_mut().set_system_dark(platform::system_dark());
         self.as_mut().set_system_accent(QString::from(
-            win::accent_colors().map(|(light, dark)| accent_json(light, dark)).unwrap_or_default(),
+            platform::accent_colors().map(|(light, dark)| accent_json(light, dark)).unwrap_or_default(),
         ));
-        self.as_mut().set_reduce_motion(win::reduce_motion());
-        self.as_mut().set_power_saver(win::power_saver());
+        self.as_mut().set_reduce_motion(platform::reduce_motion());
+        self.as_mut().set_power_saver(platform::power_saver());
         refresh_wallpaper_colors(self.qt_thread());
         self.refresh_toasts_enabled();
     }
@@ -2511,8 +2552,8 @@ impl qobject::AppController {
     pub fn refresh_toasts_enabled(mut self: Pin<&mut Self>) {
         // Also when the window comes back to the front: battery saver may
         // have changed meanwhile.
-        self.as_mut().set_power_saver(win::power_saver());
-        self.set_toasts_enabled(win::toast::enabled());
+        self.as_mut().set_power_saver(platform::power_saver());
+        self.set_toasts_enabled(platform::toast::enabled());
         core_host::spawn(core_host::refresh_wake());
     }
 
@@ -2606,7 +2647,9 @@ impl qobject::AppController {
             Changes::REMOTE
         });
         if let Some(opts) = options {
-            crate::pc_mirror::start(id, opts);
+            if let Err(reason) = crate::pc_mirror::start(id, opts) {
+                tracing::warn!(%reason, "can't share this PC's screen");
+            }
         } else {
             core_host::refresh_capabilities();
         }
@@ -2627,8 +2670,10 @@ impl qobject::AppController {
             }
             Changes::REMOTE
         });
-        if let Some(opts) = options {
-            crate::pc_mirror::start(id, opts);
+        if let Some(opts) = options
+            && let Err(reason) = crate::pc_mirror::start(id, opts)
+        {
+            tracing::warn!(%reason, "can't share this PC's screen");
         }
     }
 
@@ -2667,7 +2712,10 @@ impl qobject::AppController {
         let (Some(id), Some(node)) = (super::parse_device(device), core_host::node()) else { return };
         core_host::spawn(async move {
             match node.unpair(id).await {
-                Ok(()) => forget_home_layout(&id.to_string()),
+                Ok(()) => {
+                    forget_home_layout(&id.to_string());
+                    forget_shelf_device(&id.to_string());
+                }
                 Err(e) => show_message(describe(&e)),
             }
         });
@@ -2694,7 +2742,7 @@ impl qobject::AppController {
 
     pub fn wifi_networks(&self) -> QString {
         QString::from(
-            &serde_json::to_string(&crate::win::wifi::saved_networks()).unwrap_or_else(|_| "[]".into()),
+            &serde_json::to_string(&crate::platform::wifi::saved_networks()).unwrap_or_else(|_| "[]".into()),
         )
     }
 
@@ -2714,7 +2762,7 @@ impl qobject::AppController {
     pub fn unlock_set_up(&self, device: &QString) -> bool {
         #[cfg(windows)]
         if let Some(id) = super::parse_device(device) {
-            return crate::win::unlock::is_registered() && crate::win::unlock::enrolled_with(id);
+            return crate::platform::unlock::is_registered() && crate::platform::unlock::enrolled_with(id);
         }
         let _ = device;
         false
@@ -2722,7 +2770,7 @@ impl qobject::AppController {
 
     pub fn unlock_needs_program_files(&self) -> bool {
         #[cfg(windows)]
-        let needs = !crate::win::unlock::installed_in_program_files();
+        let needs = !crate::platform::unlock::installed_in_program_files();
         #[cfg(not(windows))]
         let needs = false;
         needs
@@ -2742,14 +2790,14 @@ impl qobject::AppController {
             let qt = self.qt_thread();
             let device = device.clone();
             core_host::spawn(async move {
-                let result = match crate::win::unlock::enroll(id, password).await {
-                    crate::win::unlock::Enrolled::Done => "done",
-                    crate::win::unlock::Enrolled::WrongPassword => "wrong_password",
-                    crate::win::unlock::Enrolled::Declined => "declined",
-                    crate::win::unlock::Enrolled::PhoneAway => "phone_away",
-                    crate::win::unlock::Enrolled::PhoneCant => "phone_cant",
-                    crate::win::unlock::Enrolled::NoBiometric => "no_biometric",
-                    crate::win::unlock::Enrolled::Failed => "failed",
+                let result = match crate::platform::unlock::enroll(id, password).await {
+                    crate::platform::unlock::Enrolled::Done => "done",
+                    crate::platform::unlock::Enrolled::WrongPassword => "wrong_password",
+                    crate::platform::unlock::Enrolled::Declined => "declined",
+                    crate::platform::unlock::Enrolled::PhoneAway => "phone_away",
+                    crate::platform::unlock::Enrolled::PhoneCant => "phone_cant",
+                    crate::platform::unlock::Enrolled::NoBiometric => "no_biometric",
+                    crate::platform::unlock::Enrolled::Failed => "failed",
                 };
                 let _ = qt.queue(move |object| object.unlock_result(device, QString::from(result)));
             });
@@ -2765,7 +2813,7 @@ impl qobject::AppController {
     /// with the last.
     #[cfg(windows)]
     fn unlock_toggled(self: Pin<&mut Self>, id: DeviceId, on: bool) {
-        use crate::win::unlock;
+        use crate::platform::unlock;
         let Some(node) = core_host::node() else { return };
         let others_on = node.paired_devices().unwrap_or_default().iter().any(|d| {
             d.id != id
@@ -2788,7 +2836,7 @@ impl qobject::AppController {
                 qt.queue(move |object| object.unlock_result(device, QString::from("needs_program_files")));
             return;
         }
-        crate::win::vcam::run_elevated_for_code(arg, move |code| {
+        crate::platform::vcam::run_elevated_for_code(arg, move |code| {
             core_host::refresh_capabilities();
             let ok = code == Some(0);
             if !ok {
@@ -2854,6 +2902,8 @@ impl qobject::AppController {
         }
         if name_str == "remote_input" {
             if !on {
+                #[cfg(target_os = "linux")]
+                crate::pc_mirror::release_screencast_pointer(&id);
                 crate::remote::stop_all();
             }
             core_host::host().hub.update(|s| {
@@ -2961,7 +3011,7 @@ impl qobject::AppController {
         }
         self.as_mut().set_update_busy(true);
         let qt = self.qt_thread();
-        std::thread::spawn(move || {
+        let spawned = nectarlink_core::threads::spawn("update-check", move || {
             let message = std::panic::catch_unwind(|| crate::updater::check_now(true))
                 .unwrap_or_else(|_| Some(tr!("App", "Couldn't check for updates. Try again.")));
             let _ = qt.queue(move |mut object| {
@@ -2971,6 +3021,10 @@ impl qobject::AppController {
                 }
             });
         });
+        if spawned.is_none() {
+            self.as_mut().set_update_busy(false);
+            self.toast(QString::from(&tr!("App", "Couldn't check for updates. Try again.")));
+        }
     }
 
     pub fn install_update(self: Pin<&mut Self>) {
@@ -3224,6 +3278,7 @@ impl qobject::AppController {
         }
     }
 
+    /// Toggles the slide-out Shelf panel at the screen edge without stealing focus.
     pub fn toggle_shelf(mut self: Pin<&mut Self>) {
         if self.shelf_open {
             self.close_shelf();
@@ -3233,7 +3288,7 @@ impl qobject::AppController {
             let json = compute_shelf_items_json(idx);
             self.as_mut().set_shelf_items(QString::from(&json));
             self.as_mut().set_shelf_open(true);
-            win::tray::apply_no_activate_style_by_title(&shelf_title());
+            platform::tray::apply_no_activate_style_by_title(&shelf_title());
         }
     }
 
@@ -3254,9 +3309,36 @@ impl qobject::AppController {
         self.as_mut().set_shelf_items(QString::from(&json));
     }
 
+    pub fn set_shelf_device(mut self: Pin<&mut Self>, device: &QString) {
+        let Some(id) = super::parse_device(device) else { return };
+        if !core_host::host().hub.read(|s| s.device(&id).is_some()) {
+            return;
+        }
+        let picked = Some(id.to_string());
+        if crate::settings::shelf_device() != picked {
+            crate::settings::set_shelf_device(picked.clone());
+            let saved =
+                crate::settings::Settings::update(&core_host::host().data_dir, |s| s.shelf_device = picked);
+            if let Err(e) = saved {
+                tracing::warn!(error = %e, "can't save the Shelf's device");
+            }
+        }
+        if self.shelf_open {
+            let json = compute_shelf_items_json(self.current_device);
+            self.as_mut().set_shelf_items(QString::from(&json));
+        }
+    }
+
     pub fn style_shelf_window(&self) {
-        win::tray::apply_no_activate_style_by_title(&shelf_title());
-        win::tray::apply_no_activate_style_by_title(&crate::i18n::translate("IslandWindow", "Nectar Island"));
+        #[cfg(target_os = "linux")]
+        if *self.layer_shell_supported() {
+            super::native::ffi::linux_attach_layer_shell_overlays();
+        }
+        platform::tray::apply_no_activate_style_by_title(&shelf_title());
+        platform::tray::apply_no_activate_style_by_title(&crate::i18n::translate(
+            "IslandWindow",
+            "Nectar Island",
+        ));
     }
 
     fn toggle_media_flyout(self: Pin<&mut Self>) {
@@ -3277,13 +3359,13 @@ impl qobject::AppController {
     }
 
     fn open_media_flyout(mut self: Pin<&mut Self>, from_hover: bool) {
-        let no_activate = from_hover || win::tray::is_fullscreen_app_active();
+        let no_activate = from_hover || platform::tray::is_fullscreen_app_active();
         if self.media_flyout_open {
             if !from_hover && self.media_flyout_hover {
                 self.as_mut().set_media_flyout_hover(false);
                 if !no_activate && self.media_flyout_no_activate {
                     self.as_mut().set_media_flyout_no_activate(false);
-                    win::tray::activate_flyout_window(&media_flyout_title());
+                    platform::tray::activate_flyout_window(&media_flyout_title());
                 }
             }
             let rev = self.media_flyout_revision.wrapping_add(1);
@@ -3299,7 +3381,7 @@ impl qobject::AppController {
     }
 
     pub fn close_media_flyout(mut self: Pin<&mut Self>, from_focus_loss: bool) {
-        win::tray::set_flyout_watching(false);
+        platform::tray::set_flyout_watching(false);
         #[cfg(windows)]
         {
             self.as_mut().rust_mut().media_flyout_from_media_tray = false;
@@ -3322,12 +3404,12 @@ impl qobject::AppController {
         #[cfg(windows)]
         {
             if self.rust().media_flyout_from_media_tray
-                && let Some(anchor) = win::media_tray::anchor()
+                && let Some(anchor) = platform::media_tray::anchor()
             {
                 return Some(anchor);
             }
         }
-        win::tray::tray_anchor()
+        platform::tray::tray_anchor()
     }
 
     pub fn media_flyout_position(&self, width: i32, height: i32) -> QMap<QMapPair_QString_QVariant> {
@@ -3360,21 +3442,26 @@ impl qobject::AppController {
             let ratio = flyout_pixel_ratio(info.dpr, qt_scale_factor());
             let (px, py) =
                 native_flyout_position(info.anchor, info.monitor, info.work, (width, height), ratio);
-            win::tray::position_flyout_window(&media_flyout_title(), px, py, self.media_flyout_no_activate);
+            platform::tray::position_flyout_window(
+                &media_flyout_title(),
+                px,
+                py,
+                self.media_flyout_no_activate,
+            );
         }
     }
 
     pub fn activate_media_flyout(mut self: Pin<&mut Self>) {
         self.as_mut().set_media_flyout_hover(false);
         self.as_mut().set_media_flyout_no_activate(false);
-        win::tray::activate_flyout_window(&media_flyout_title());
+        platform::tray::activate_flyout_window(&media_flyout_title());
     }
 
     pub fn style_edge_drop_window(&self) {
         #[cfg(windows)]
-        win::edge_drop::position_pill_window(&edge_drop_title());
+        platform::edge_drop::position_pill_window(&edge_drop_title());
         #[cfg(not(windows))]
-        win::tray::apply_no_activate_style_by_title(&edge_drop_title());
+        platform::tray::apply_no_activate_style_by_title(&edge_drop_title());
     }
 
     pub fn finish_edge_drop_close(mut self: Pin<&mut Self>) {
@@ -3550,7 +3637,7 @@ impl qobject::AppController {
                             };
                             match std::fs::read(p)
                                 .map_err(|e| e.to_string())
-                                .and_then(|b| crate::win::clipboard::write_image(mime, &b))
+                                .and_then(|b| crate::platform::clipboard::write_image(mime, &b))
                             {
                                 Ok(()) => show_message(tr!("App", "Copied to clipboard.")),
                                 Err(_) => {
@@ -3599,7 +3686,7 @@ impl qobject::AppController {
         if s.is_empty() {
             return;
         }
-        match crate::win::clipboard::write(&s) {
+        match crate::platform::clipboard::write(&s) {
             Ok(()) => show_message(tr!("App", "Copied to clipboard.")),
             Err(_) => show_message(tr!("App", "Could not copy to the clipboard.")),
         }
@@ -3625,11 +3712,11 @@ impl qobject::AppController {
     }
 
     pub fn island_cover(&self, x: i32, y: i32, width: i32, height: i32) -> i32 {
-        crate::win::island_aware::cover((x, y, width, height))
+        crate::platform::island_aware::cover((x, y, width, height))
     }
 
     pub fn pointer_inside(&self, x: i32, y: i32, width: i32, height: i32) -> bool {
-        crate::win::island_aware::cursor().is_some_and(|(px, py)| {
+        crate::platform::island_aware::cursor().is_some_and(|(px, py)| {
             px >= x && py >= y && px < x.saturating_add(width) && py < y.saturating_add(height)
         })
     }
@@ -3655,7 +3742,7 @@ impl qobject::AppController {
         {
             use crate::menu_bar_island::{Live, look};
             let live = Live::from_parts(&String::from(kind), &String::from(caller), seconds, percent, failed);
-            win::tray::show_live(&look(&live), &String::from(tooltip));
+            platform::tray::show_live(&look(&live), &String::from(tooltip));
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (kind, caller, seconds, percent, failed, tooltip);
@@ -3668,7 +3755,7 @@ impl qobject::AppController {
         #[cfg(target_os = "macos")]
         if width > 0
             && height > 0
-            && let Some(info) = win::tray::tray_anchor()
+            && let Some(info) = platform::tray::tray_anchor()
         {
             // The item's place is in points; QML's pixels are points over Qt's own scale.
             let scale = qt_scale_factor();
@@ -3692,7 +3779,7 @@ impl qobject::AppController {
     pub fn menu_bar_item_shown(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            win::tray::item_in_sight()
+            platform::tray::item_in_sight()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -3702,7 +3789,7 @@ impl qobject::AppController {
 
     pub fn set_menu_bar_panel_shown(&self, shown: bool) {
         #[cfg(target_os = "macos")]
-        win::tray::set_panel_shown(shown);
+        platform::tray::set_panel_shown(shown);
         #[cfg(not(target_os = "macos"))]
         {
             let _ = shown;
@@ -3714,7 +3801,7 @@ impl qobject::AppController {
 
     pub fn work_area(&self) -> cxx_qt_lib::QMap<cxx_qt_lib::QMapPair_QString_QVariant> {
         let mut map = cxx_qt_lib::QMap::<cxx_qt_lib::QMapPair_QString_QVariant>::default();
-        if let Some((x, y, w, h)) = crate::win::work_area() {
+        if let Some((x, y, w, h)) = crate::platform::work_area() {
             for (key, value) in [("x", x), ("y", y), ("width", w), ("height", h)] {
                 map.insert(QString::from(key), cxx_qt_lib::QVariant::from(&value));
             }
@@ -4235,20 +4322,44 @@ fn selected_device(current_device_idx: i32) -> Option<DeviceId> {
     core_host::host().hub.read(|s| s.devices.get(idx).map(|d| d.id))
 }
 
+/// The device the Shelf sends to: the one picked in the Shelf while it's
+/// paired (#1167), even offline, when what's dropped waits for it; else the
+/// device the window shows if it's online, else an online one.
 fn resolve_shelf_device(current_device_idx: i32) -> (Option<DeviceId>, String, bool) {
+    let picked = crate::settings::shelf_device().and_then(|id| id.parse::<DeviceId>().ok());
     core_host::host().hub.read(|s| {
         let idx = current_device_idx.max(0) as usize;
-        let chosen = s
-            .devices
-            .get(idx)
-            .filter(|d| matches!(d.link, LinkState::Online { .. }))
+        let chosen = picked
+            .and_then(|id| s.device(&id))
+            .or_else(|| s.devices.get(idx).filter(|d| matches!(d.link, LinkState::Online { .. })))
             .or_else(|| s.devices.iter().find(|d| matches!(d.link, LinkState::Online { .. })))
             .or_else(|| s.devices.get(idx))
             .or_else(|| s.devices.first());
         match chosen {
-            Some(d) => (Some(d.id), d.info.name.clone(), matches!(d.link, LinkState::Online { .. })),
+            Some(d) => (
+                Some(d.id),
+                s.name_of(&d.id).unwrap_or_else(|| d.info.name.clone()),
+                matches!(d.link, LinkState::Online { .. }),
+            ),
             None => (None, String::new(), false),
         }
+    })
+}
+
+/// The paired devices the Shelf can send to, for its device picker (#1167).
+fn shelf_devices_json() -> Vec<serde_json::Value> {
+    core_host::host().hub.read(|s| {
+        s.devices
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id.to_string(),
+                    "name": s.name_of(&d.id).unwrap_or_else(|| d.info.name.clone()),
+                    "isPc": d.is_pc(),
+                    "online": matches!(d.link, LinkState::Online { .. }),
+                })
+            })
+            .collect()
     })
 }
 
@@ -4449,7 +4560,7 @@ fn compute_shelf_items_json(current_device_idx: i32) -> String {
             })
         } else {
             // Text only, read again only once something new is copied (#688).
-            match crate::win::clipboard::peek_text() {
+            match crate::platform::clipboard::peek_text() {
                 Some(t) => serde_json::json!({
                     "id": "",
                     "kind": "text",
@@ -4534,12 +4645,33 @@ fn compute_shelf_items_json(current_device_idx: i32) -> String {
         "deviceName": device_name,
         "deviceIsPc": device_is_pc,
         "online": online,
+        "devices": shelf_devices_json(),
         "latestPhoto": latest_photo.unwrap_or(serde_json::Value::Null),
         "latestScreenshot": latest_screenshot.unwrap_or(serde_json::Value::Null),
         "currentClip": current_clip,
         "recentFiles": recent_files,
     })
     .to_string()
+}
+
+/// The LocalSend devices nearby, as Home's LocalSend card reads them.
+fn localsend_peers_json(peers: Vec<nectarlink_core::LocalSendPeer>) -> String {
+    let entries: Vec<serde_json::Value> = peers
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id.to_string(),
+                "alias": p.alias,
+                "deviceModel": p.device_model.unwrap_or_default(),
+                "deviceType": p.device_type,
+                "fingerprint": p.fingerprint,
+                "ip": p.ip,
+                "port": p.port,
+                "protocol": p.protocol,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(entries).to_string()
 }
 
 fn compute_data_retention_json() -> String {
@@ -4550,8 +4682,25 @@ fn compute_data_retention_json() -> String {
             (s.history.len(), s.history_enabled, finished)
         });
     let notification_image_bytes = crate::notifications::cached_image_bytes();
-    let (cached_sms_threads, cached_sms_messages, message_attachment_bytes) = crate::messages::cache_stats();
-    let (photo_thumb_files, photo_thumb_bytes) = crate::photos::cache_stats();
+    data_retention_json(
+        &counts,
+        (notification_history, notification_history_enabled, notification_image_bytes),
+        transfer_records,
+        crate::messages::cache_stats(),
+        crate::photos::cache_stats(),
+    )
+}
+
+/// What Storage and privacy lists, as QML reads it: the core's counts, then
+/// notification history (count, on, image bytes), finished transfers, cached
+/// texts (threads, messages, attachment bytes) and photo thumbnails (files, bytes).
+fn data_retention_json(
+    counts: &nectarlink_core::DataRetentionCounts,
+    (notification_history, notification_history_enabled, notification_image_bytes): (usize, bool, u64),
+    transfer_records: usize,
+    (cached_sms_threads, cached_sms_messages, message_attachment_bytes): (usize, usize, u64),
+    (photo_thumb_files, photo_thumb_bytes): (usize, u64),
+) -> String {
     serde_json::json!({
         "clipboardItems": counts.clipboard_items,
         "clipboardBytes": counts.clipboard_bytes,
@@ -4646,6 +4795,18 @@ fn forget_home_layout(device: &str) {
     }
 }
 
+/// An unpaired device stops being the one the Shelf sends to (#1167).
+fn forget_shelf_device(device: &str) {
+    if crate::settings::shelf_device().as_deref() != Some(device) {
+        return;
+    }
+    crate::settings::set_shelf_device(None);
+    let forgotten = crate::settings::Settings::update(&core_host::host().data_dir, |s| s.shelf_device = None);
+    if let Err(e) = forgotten {
+        tracing::warn!(error = %e, "can't forget an unpaired device as the Shelf's");
+    }
+}
+
 fn home_summary_json(device: DeviceId) -> String {
     home_store(|s| {
         let Some(d) = s.devices.get(&device) else { return String::new() };
@@ -4734,7 +4895,10 @@ pub(crate) fn on_home_event(event: &nectarlink_core::NodeEvent) {
     let shelf_active = is_shelf_open();
     match event {
         NodeEvent::LinkChanged { device, link: LinkState::Online { .. } } if watched == Some(*device) => {
-            refresh_home_if_needed(*device, true, true, true);
+            // A new connection reads it all again; another path on the same
+            // one only fills in what hasn't loaded yet.
+            let news = core_host::link_is_news(device);
+            refresh_home_if_needed(*device, news, news, news);
         }
         NodeEvent::LinkChanged { device, link: LinkState::Offline { .. } } => {
             home_store(|s| {
@@ -5143,7 +5307,7 @@ pub(crate) fn on_edge_drop_enter(open_on_device: bool) {
         object.as_mut().set_edge_drop_open_on_device(open_on_device);
         object.as_mut().set_edge_drop_hovering(true);
         object.as_mut().set_edge_drop_open(true);
-        win::edge_drop::position_pill_window(&edge_drop_title());
+        platform::edge_drop::position_pill_window(&edge_drop_title());
     });
 }
 
@@ -5330,6 +5494,8 @@ mod tests {
             cell_bars: Some(4),
             cell_type: Some("5G".into()),
             wifi_bars: Some(3),
+            unplug_at: None,
+            plug_in_at: None,
         };
         assert_eq!(format_tray_device_summary("Pixel 9", &b), "Pixel 9 · 85%, charging · Wi-Fi 3/4 · 5G 4/4");
 
@@ -5341,6 +5507,8 @@ mod tests {
             cell_bars: Some(2),
             cell_type: None,
             wifi_bars: None,
+            unplug_at: None,
+            plug_in_at: None,
         };
         assert_eq!(format_tray_device_summary("Galaxy", &basic), "Galaxy · 40% · Cell 2/4");
     }
@@ -5425,5 +5593,190 @@ mod tests {
         }
         assert_eq!(flyout_pixel_ratio(0.0, 1.5), 1.5);
         assert_eq!(flyout_pixel_ratio(f64::NAN, 1.0), 1.0);
+    }
+
+    // ---- The JSON QML reads (refactor characterisation): field names and types stay put ----
+
+    fn parse(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).expect("valid JSON")
+    }
+
+    // Home's cards read AppController.homeSummary(device).
+    #[test]
+    fn home_summary_keeps_the_shape_qml_reads() {
+        let device = DeviceId([0xA7; 32]);
+        home_store(|s| {
+            s.devices.insert(
+                device,
+                HomeDeviceSummary {
+                    sms_loaded: true,
+                    sms_busy: false,
+                    unread_messages: 3,
+                    unread_sender: "Sam".into(),
+                    calls_loaded: true,
+                    calls_busy: false,
+                    missed_calls: 1,
+                    missed_caller: "Alex".into(),
+                    photo_loaded: true,
+                    photo_busy: false,
+                    photo_id: "p1".into(),
+                    photo_name: "IMG_1.jpg".into(),
+                    photo_date: 1_700_000_000,
+                    photo_thumb: "data:image/jpeg;base64,AAAA".into(),
+                    photo_is_video: false,
+                    photo_is_screenshot: true,
+                },
+            )
+        });
+        let summary = home_summary_json(device);
+        home_store(|s| s.devices.remove(&device));
+        assert_eq!(
+            parse(&summary),
+            serde_json::json!({
+                "smsReady": true,
+                "unreadMessages": 3,
+                "unreadSender": "Sam",
+                "callsReady": true,
+                "missedCalls": 1,
+                "missedCaller": "Alex",
+                "photoReady": true,
+                "photoId": "p1",
+                "photoName": "IMG_1.jpg",
+                "photoDate": 1_700_000_000,
+                "photoThumb": "data:image/jpeg;base64,AAAA",
+                "photoIsVideo": false,
+                "photoIsScreenshot": true,
+            })
+        );
+        assert_eq!(home_summary_json(DeviceId([0xA8; 32])), "", "a phone Home hasn't read yet");
+    }
+
+    // Home's LocalSend card reads AppController.localsendPeersJson.
+    #[test]
+    fn localsend_peers_keep_the_shape_qml_reads() {
+        let id = DeviceId([0x5C; 32]);
+        let peer = |device_model: Option<&str>| nectarlink_core::LocalSendPeer {
+            id,
+            alias: "Nice Mango".into(),
+            device_model: device_model.map(Into::into),
+            device_type: "mobile".into(),
+            fingerprint: "ab12".into(),
+            ip: "192.168.1.20".into(),
+            port: 53317,
+            protocol: "https".into(),
+        };
+        assert_eq!(
+            parse(&localsend_peers_json(vec![peer(Some("Pixel 9")), peer(None)])),
+            serde_json::json!([
+                {
+                    "id": id.to_string(),
+                    "alias": "Nice Mango",
+                    "deviceModel": "Pixel 9",
+                    "deviceType": "mobile",
+                    "fingerprint": "ab12",
+                    "ip": "192.168.1.20",
+                    "port": 53317,
+                    "protocol": "https",
+                },
+                {
+                    "id": id.to_string(),
+                    "alias": "Nice Mango",
+                    "deviceModel": "",
+                    "deviceType": "mobile",
+                    "fingerprint": "ab12",
+                    "ip": "192.168.1.20",
+                    "port": 53317,
+                    "protocol": "https",
+                },
+            ])
+        );
+        assert_eq!(localsend_peers_json(Vec::new()), "[]");
+    }
+
+    // Settings' Storage and privacy reads AppController.dataRetentionSummary.
+    #[test]
+    fn data_retention_keeps_the_shape_qml_reads() {
+        let counts = nectarlink_core::DataRetentionCounts {
+            clipboard_items: 4,
+            clipboard_bytes: 2048,
+            timeline_items: 12,
+            timeline_retention_days: 30,
+            chat_threads: 2,
+            chat_messages: 9,
+            received_file_records: 5,
+        };
+        assert_eq!(
+            parse(&data_retention_json(&counts, (7, true, 4096), 3, (6, 120, 8192), (10, 65536))),
+            serde_json::json!({
+                "clipboardItems": 4,
+                "clipboardBytes": 2048,
+                "timelineItems": 12,
+                "timelineRetentionDays": 30,
+                "notificationHistory": 7,
+                "notificationHistoryEnabled": true,
+                "notificationImageBytes": 4096,
+                "chatThreads": 2,
+                "chatMessages": 9,
+                "cachedSmsThreads": 6,
+                "cachedSmsMessages": 120,
+                "messageAttachmentBytes": 8192,
+                "photoThumbFiles": 10,
+                "photoThumbBytes": 65536,
+                // The core's received files and the finished transfers here.
+                "receivedFileRecords": 8,
+            })
+        );
+    }
+
+    // The relay sheet reads AppController.relaySnapshot() and relayProbes,
+    // which are the core's types as serde writes them.
+    #[test]
+    fn relay_snapshot_and_probes_keep_the_shape_qml_reads() {
+        use nectarlink_core::relays::{
+            HomeRelay, RelayProbe, RelayRegion, RelayRoute, RelayServer, RelaySnapshot,
+        };
+        let url = "https://relay.example.net/";
+        let snapshot = RelaySnapshot {
+            servers: vec![RelayServer {
+                url: url.into(),
+                provider: "number 0".into(),
+                region: RelayRegion::Europe,
+                enabled: true,
+            }],
+            home: vec![HomeRelay { url: url.into(), connected: true, failed: false }],
+            routes: vec![RelayRoute { device: "Pixel 9".into(), url: url.into() }],
+        };
+        assert_eq!(
+            serde_json::to_value(&snapshot).unwrap(),
+            serde_json::json!({
+                "servers": [{ "url": url, "provider": "number 0", "region": "europe", "enabled": true }],
+                "home": [{ "url": url, "connected": true, "failed": false }],
+                "routes": [{ "device": "Pixel 9", "url": url }],
+            })
+        );
+        let regions = [
+            RelayRegion::NorthAmericaEast,
+            RelayRegion::NorthAmericaWest,
+            RelayRegion::Europe,
+            RelayRegion::AsiaPacific,
+            RelayRegion::Custom,
+        ]
+        .map(|r| serde_json::to_value(r).unwrap());
+        assert_eq!(
+            regions,
+            ["north_america_east", "north_america_west", "europe", "asia_pacific", "custom"]
+                .map(serde_json::Value::from)
+        );
+        let probes = vec![
+            RelayProbe { url: url.into(), rtt_ms: Some(42), timed_out: false },
+            RelayProbe { url: url.into(), rtt_ms: None, timed_out: true },
+        ];
+        assert_eq!(
+            serde_json::to_value(&probes).unwrap(),
+            serde_json::json!([
+                { "url": url, "rtt_ms": 42, "timed_out": false },
+                { "url": url, "rtt_ms": null, "timed_out": true },
+            ])
+        );
     }
 }

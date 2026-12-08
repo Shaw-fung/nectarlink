@@ -8,6 +8,9 @@ import app.nectarlink
 // the phone. One per mirroring (`mirrorKey`); closing it ends that one.
 Window {
     id: win
+    // Right-to-left languages (Arabic) mirror the whole window.
+    LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
+    LayoutMirroring.childrenInherit: true
     required property string mirrorKey
     // The toolbar and its menus have fixed sizes: their text keeps the design
     // size whatever Text size says (#733).
@@ -125,6 +128,17 @@ Window {
         // Out of sight, no key of the game stays held (#739).
         if (win.visibility === Window.Minimized || win.visibility === Window.Hidden)
             Keymap.lift(win.mirrorKey)
+    }
+
+    function bringToFront() {
+        if (visibility === Window.Minimized) {
+            if (lastWindowedVisibility === Window.Maximized)
+                showMaximized()
+            else
+                showNormal()
+        }
+        raise()
+        requestActivate()
     }
 
     function toggleFullscreen() {

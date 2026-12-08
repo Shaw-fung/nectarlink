@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -43,7 +44,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -81,6 +81,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
@@ -110,6 +111,7 @@ import app.nectarlink.android.core.Device
 import app.nectarlink.android.core.PcFolder
 import app.nectarlink.android.core.LocalNetwork
 import app.nectarlink.android.core.WakeState
+import app.nectarlink.android.core.isClipboard
 import app.nectarlink.android.core.isFinished
 import app.nectarlink.android.files.ReceivedFiles
 import app.nectarlink.android.files.transferTitle
@@ -125,14 +127,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.nectarlink.android.BuildConfig
 import app.nectarlink.android.sms.PhoneSms
 import app.nectarlink.android.ui.Disclosures
-import app.nectarlink.android.ui.WhatsNewButton
 import app.nectarlink.android.ui.guide.GuideHighlightTarget
 import app.nectarlink.android.ui.launchDisclosed
 import app.nectarlink.android.ui.theme.LocalHomeCardColors
 import app.nectarlink.android.ui.theme.LocalGlassTheme
 import app.nectarlink.android.ui.theme.LocalReducedMotion
 import app.nectarlink.android.ui.theme.bentoWell
-import app.nectarlink.android.ui.theme.glassModalBlur
 import app.nectarlink.android.ui.theme.glassModalContainerColor
 import app.nectarlink.android.ui.theme.glassModalScrimColor
 import app.nectarlink.android.ui.theme.liquidGlassCard
@@ -181,7 +181,6 @@ import kotlinx.coroutines.withContext
 @Composable
 fun HomeScreen(
     state: CoreState,
-    @Suppress("UNUSED_PARAMETER") showNowPlaying: Boolean = true,
     /** The crash card, when there's a crash to offer to report. */
     crashCard: (@Composable () -> Unit)? = null,
     onRing: (id: String, on: Boolean) -> Unit,
@@ -269,6 +268,10 @@ fun HomeScreen(
     onHighlightConsumed: () -> Unit = {},
     onEditingChange: (Boolean) -> Unit = {},
     onShowUndoSnackbar: (message: String, undoLabel: String, onUndo: () -> Unit) -> Unit = { _, _, _ -> },
+    /** How much of the bottom the floating dock covers: the clip notice sits above it. */
+    bottomInset: androidx.compose.ui.unit.Dp = 0.dp,
+    /** A snackbar is up where the clip notice floats: the notice waits for it to go. */
+    snackbarShowing: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -379,9 +382,6 @@ fun HomeScreen(
         finishEditMode()
     }
 
-    val anyModalOpen = browseFilesPcId != null || showClipboardHistory || showTimeline ||
-        editState.galleryOpen || editState.chooseCardId != null
-
     // Scroll to newly added card once the Add cards sheet closes and pulse its border.
     LaunchedEffect(editState.flashCardId, editState.flashTick, editState.galleryOpen) {
         val cardId = editState.flashCardId ?: return@LaunchedEffect
@@ -415,7 +415,7 @@ fun HomeScreen(
             GuideHighlightTarget.HOME_PAIR_PC -> if (state.devices.isEmpty()) "no_paired_pc_card" else "home_header"
             GuideHighlightTarget.HOME_PC_CARD -> if (activeDevice != null) "home_card_${HomeCardIds.PC}" else "no_paired_pc_card"
             GuideHighlightTarget.HOME_PC_AUDIO -> if (activeDevice != null) "home_card_${HomeCardIds.SOUND}" else "no_paired_pc_card"
-            GuideHighlightTarget.HOME_SEND_QUEUE -> if (state.sendQueue.isNotEmpty()) "send_queue" else "home_header"
+            GuideHighlightTarget.HOME_SEND_QUEUE -> if (state.sendQueue.any { !it.kind.isClipboard() }) "send_queue" else "home_header"
             GuideHighlightTarget.HOME_SETUP_PERMISSIONS -> "permissions_setup_card"
             GuideHighlightTarget.HOME_LOCALSEND -> "home_card_${HomeCardIds.LOCAL_SEND}"
             GuideHighlightTarget.HOME_CLIPBOARD_HISTORY -> "home_card_${HomeCardIds.CLIPBOARD}"
@@ -469,311 +469,282 @@ fun HomeScreen(
         }
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = modifier.glassModalBlur(isGlass && anyModalOpen),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(
-            start = 16.dp,
-            top = 16.dp,
-            end = 16.dp,
-            bottom = if (editState.editing) 32.dp else 104.dp,
-        ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item(key = "home_header", contentType = "header") {
-            if (editState.editing && activeDevice != null) {
-                HomeEditBar(
-                    deviceName = activeDevice.name,
-                    deviceKind = activeKind,
-                    sameKindCount = sameKindDevices.size,
-                    canUndo = editState.canUndo,
-                    canRedo = editState.canRedo,
-                    onUndo = { editState.undo(persistLayout) },
-                    onRedo = { editState.redo(persistLayout) },
-                    onAddCards = { editState.galleryOpen = true },
-                    onReset = handleReset,
-                    onUseForAll = handleUseForAll,
-                    onDone = ::finishEditMode,
+    // Clips waiting for a PC float above the dock rather than sit in the list, so nothing on
+    // Home moves when one comes or goes (#1197). The list gets that much more room at its end.
+    val pendingClips = remember(state.sendQueue) { pendingClipsNewestFirst(state.sendQueue) }
+    val clipsPending = pendingClips.isNotEmpty() && !editState.editing
+    var clipNoticeHeight by remember { mutableStateOf(0.dp) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+
+    Box(modifier = modifier) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                start = 16.dp,
+                top = 16.dp,
+                end = 16.dp,
+                bottom = when {
+                    editState.editing -> 32.dp
+                    clipsPending -> 104.dp + clipNoticeHeight
+                    else -> 104.dp
+                },
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "home_header", contentType = "header") {
+                if (editState.editing && activeDevice != null) {
+                    HomeEditBar(
+                        deviceName = activeDevice.name,
+                        deviceKind = activeKind,
+                        sameKindCount = sameKindDevices.size,
+                        canUndo = editState.canUndo,
+                        canRedo = editState.canRedo,
+                        onUndo = { editState.undo(persistLayout) },
+                        onRedo = { editState.redo(persistLayout) },
+                        onAddCards = { editState.galleryOpen = true },
+                        onReset = handleReset,
+                        onUseForAll = handleUseForAll,
+                        onDone = ::finishEditMode,
+                    )
+                } else {
+                    // What doesn't fit beside the title goes into More options (#1173).
+                    HomeHeader(
+                        canEdit = activeDevice != null,
+                        reducedMotion = reducedMotion,
+                        onOpenFeaturesGuide = onOpenFeaturesGuide,
+                        onEdit = ::enterEditMode,
+                        onRefresh = onRefresh,
+                        onPairNew = onPairNew,
+                    )
+                }
+            }
+
+            if (!editState.editing && deviceCards.size > 1) {
+                item(key = "home_device_chips", contentType = "device_chips") {
+                    DeviceChips(
+                        devices = deviceCards,
+                        selectedId = activeDevice?.id,
+                        onSelect = { selectedDeviceId = it },
+                    )
+                }
+            }
+
+            if (!editState.editing) {
+                homeStatusStack(
+                    state = state,
+                    proximityAsks = proximityAsks,
+                    mirrorSession = mirrorSession,
+                    webcamSession = webcamSession,
+                    recorderSession = recorderSession,
+                    micStreamingTo = micStreamingTo,
+                    pulsingTarget = pulsingTarget,
+                    onOpenFeaturesGuide = onOpenFeaturesGuide,
+                    onOpenWalkthrough = onOpenWalkthrough,
+                    onPairNew = onPairNew,
+                    onStopRinging = onStopRinging,
+                    onStopMirror = onStopMirror,
+                    onOpenWebcam = onOpenWebcam,
+                    onStopWebcam = onStopWebcam,
+                    onOpenRecorder = onOpenRecorder,
+                    onStopRecorder = onStopRecorder,
+                    onStopMic = onStopMic,
+                    onStopKeyboardFromPc = onStopKeyboardFromPc,
+                    onAcceptWebcamRequest = onAcceptWebcamRequest,
+                    onDismissWebcamRequest = onDismissWebcamRequest,
+                    onDeclineMicRequest = onDeclineMicRequest,
+                    onAllowStorage = onAllowStorage,
+                    onDismissStorageRequest = onDismissStorageRequest,
+                )
+            }
+
+            // Setup prompts, notices and transfers: under the device card and the controls after it.
+            val setupStack: (androidx.compose.foundation.lazy.LazyListScope.() -> Unit)? = if (editState.editing) {
+                null
+            } else {
+                {
+                    homeSetupStack(
+                        state = state,
+                        appsShared = appsShared,
+                        setupHidden = setupHidden,
+                        crashCard = crashCard,
+                        updater = updater,
+                        showWhatsNewGuideBanner = showWhatsNewGuideBanner,
+                        showHiveInvite = showHiveInvite,
+                        communityInviteVisible = communityInviteVisible,
+                        backgroundServiceEnabled = backgroundServiceEnabled,
+                        pulsingTarget = pulsingTarget,
+                        onDismissWhatsNewGuide = onDismissWhatsNewGuide,
+                        onOpenFeaturesGuide = onOpenFeaturesGuide,
+                        onTryHive = onTryHive,
+                        onDismissHiveInvite = onDismissHiveInvite,
+                        onJoinDiscord = onJoinDiscord,
+                        onDismissCommunityInvite = onDismissCommunityInvite,
+                        onTurnOnBackgroundService = onTurnOnBackgroundService,
+                        onAccessChanged = onAccessChanged,
+                        onHideSetup = ::hideSetupCard,
+                        onCancelQueueItem = onCancelQueueItem,
+                        onCancelAllQueueItems = onCancelAllQueueItems,
+                        onRetryQueueItem = onRetryQueueItem,
+                        onClearFinishedQueueItems = onClearFinishedQueueItems,
+                        onAcceptTransfer = onAcceptTransfer,
+                        onCancelTransfer = onCancelTransfer,
+                        onPauseTransfer = onPauseTransfer,
+                        onResumeTransfer = onResumeTransfer,
+                        onClearFinishedTransfers = onClearFinishedTransfers,
+                    )
+                }
+            }
+
+            if (activeDevice != null && activeLayout != null) {
+                val autoHidden = computeAutoHiddenIds(activeLayout, state, hasMedia = mediaEntries.isNotEmpty())
+                val effectiveAutoHidden = if (editState.editing) emptySet() else autoHidden
+                homeCardsList(
+                    device = activeDevice,
+                    kind = activeKind,
+                    layout = activeLayout,
+                    state = state,
+                    editing = editState.editing,
+                    reducedMotion = reducedMotion,
+                    mediaEntries = mediaEntries,
+                    soundPcs = soundPcs,
+                    soundOnPcId = soundOnPcId,
+                    soundOnPcName = soundOnPcName,
+                    mirrorSession = mirrorSession,
+                    micStreamingTo = micStreamingTo,
+                    pulsingTarget = pulsingTarget,
+                    flashCardId = editState.flashCardId,
+                    flashTick = editState.flashTick,
+                    onMoveCard = { cardId, delta ->
+                        val next = HomeLayoutRules.moveStep(activeLayout, cardId, delta, visibleLanes = 1, autoHiddenIds = effectiveAutoHidden)
+                        editState.commitEdit(next, persistLayout)
+                    },
+                    onResizeCard = { cardId, size ->
+                        val next = HomeLayoutRules.applySize(activeLayout, cardId, size, activeKind)
+                        editState.commitEdit(next, persistLayout)
+                    },
+                    onToggleFold = { cardId ->
+                        val entry = activeLayout.cards.firstOrNull { it.id == cardId }
+                        if (entry != null) {
+                            val next = HomeLayoutRules.setFolded(activeLayout, cardId, !entry.folded)
+                            persistLayout(next)
+                        }
+                    },
+                    onToggleAutoHide = { cardId ->
+                        val entry = activeLayout.cards.firstOrNull { it.id == cardId }
+                        if (entry != null) {
+                            val next = HomeLayoutRules.setAutoHide(activeLayout, cardId, !entry.autoHide, activeKind)
+                            editState.commitEdit(next, persistLayout)
+                        }
+                    },
+                    onChooseItems = { cardId ->
+                        editState.chooseCardId = cardId
+                    },
+                    onHideCard = { cardId ->
+                        val previous = activeLayout
+                        val next = HomeLayoutRules.hideCard(activeLayout, cardId, activeKind)
+                        if (editState.editing) {
+                            editState.commitEdit(next, persistLayout)
+                        } else {
+                            persistLayout(next)
+                            val cardTitle = resources.getString(homeCardTitleRes(cardId))
+                            val hiddenMsg = resources.getString(R.string.home_card_hidden_snackbar, cardTitle)
+                            val devId = activeDevice.id
+                            val kind = activeKind
+                            onShowUndoSnackbar(hiddenMsg, undoLabel) {
+                                HomeLayoutStore.save(context, devId, kind, previous)
+                            }
+                        }
+                    },
+                    onEnterEdit = ::enterEditMode,
+                    onOpenAddCards = { editState.galleryOpen = true },
+                    onResetLayout = handleReset,
+                    onWake = onWake,
+                    onSetReconnect = onSetReconnect,
+                    onRemote = onRemote,
+                    onDeck = onDeck,
+                    onDesk = onDesk,
+                    onWebcam = onWebcam,
+                    onSendFiles = onSendFiles,
+                    onSendFolder = onSendFolder,
+                    onBrowsePcFiles = { browseFilesPcId = it },
+                    onChat = onChat,
+                    onSetPcAudio = onSetPcAudio,
+                    onPhoneSoundOnPc = onPhoneSoundOnPc,
+                    onStopSound = onStopMirror,
+                    onToggleMic = { on -> if (on) onStartMic(activeDevice.id) else onStopMic() },
+                    onSetPcRadio = onSetPcRadio,
+                    onRecord = onRecord,
+                    onRing = onRing,
+                    onUnlock = onUnlock,
+                    onPower = onPower,
+                    onHibernate = onHibernate,
+                    onShutdown = onShutdown,
+                    onRestart = onRestart,
+                    onRefreshLocalSend = onRefreshLocalSend,
+                    onOpenClipboardHistory = { showClipboardHistory = true },
+                    onOpenTimeline = { showTimeline = true },
+                    onPcMediaCommand = { pc, player, action, position ->
+                        if (core != null) {
+                            if (action == app.nectarlink.core.MediaAction.SEEK && position != null) {
+                                core.pcMedia.seek(pc, player, position.toLong())
+                            } else {
+                                core.pcMedia.command(pc, player, action)
+                            }
+                        }
+                    },
+                    onPhoneMediaCommand = { player, action, position ->
+                        core?.phoneMedia?.control(player, action, position)
+                    },
+                    onPickPcOutput = { pc, output ->
+                        core?.setPcAudioOutput(pc, output)
+                    },
+                    afterLeadCards = setupStack,
                 )
             } else {
-                Row(
-                    Modifier.padding(top = 8.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        stringResource(R.string.home_title),
-                        style = MaterialTheme.typography.headlineMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = onOpenFeaturesGuide,
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Text(stringResource(R.string.home_guide_title))
-                    }
-                    if (activeDevice != null) {
-                        IconButton(
-                            onClick = ::enterEditMode,
-                            modifier = Modifier.size(40.dp),
+                setupStack?.invoke(this)
+                if (state.localsendEnabled) {
+                    item(key = "home_card_${HomeCardIds.LOCAL_SEND}", contentType = "localsend") {
+                        Surface(
+                            shape = MaterialTheme.shapes.extraLarge,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                painter = painterResource(NectarIcons.Edit),
-                                contentDescription = stringResource(R.string.home_edit),
-                                modifier = Modifier.size(NectarIconSize.Md),
-                            )
-                        }
-                    }
-                    // What's new (#461), with a dot after an update brought something.
-                    WhatsNewButton()
-                    // Reconnects and syncs with the PCs; spins once to say so.
-                    val spin = remember { androidx.compose.animation.core.Animatable(0f) }
-                    val scope = rememberCoroutineScope()
-                    IconButton(
-                        onClick = {
-                            onRefresh()
-                            if (!reducedMotion) {
-                                scope.launch {
-                                    spin.snapTo(0f)
-                                    spin.animateTo(360f, tween(700))
-                                }
-                            }
-                        },
-                        modifier = Modifier.size(40.dp),
-                    ) {
-                        Icon(
-                            painterResource(NectarIcons.Refresh),
-                            contentDescription = stringResource(R.string.action_refresh),
-                            modifier = Modifier.size(NectarIconSize.Lg).graphicsLayer { rotationZ = spin.value },
-                        )
-                    }
-                    FilledTonalIconButton(
-                        onClick = onPairNew,
-                        modifier = Modifier.size(40.dp),
-                    ) {
-                        Icon(
-                            painterResource(NectarIcons.QrScanner),
-                            contentDescription = stringResource(R.string.action_pair_new),
-                            modifier = Modifier.size(NectarIconSize.Lg),
-                        )
-                    }
-                }
-            }
-        }
-
-        if (!editState.editing && deviceCards.size > 1) {
-            item(key = "home_device_chips", contentType = "device_chips") {
-                DeviceChips(
-                    devices = deviceCards,
-                    selectedId = activeDevice?.id,
-                    onSelect = { selectedDeviceId = it },
-                )
-            }
-        }
-
-        if (!editState.editing) {
-            homeStatusStack(
-                state = state,
-                proximityAsks = proximityAsks,
-                mirrorSession = mirrorSession,
-                webcamSession = webcamSession,
-                recorderSession = recorderSession,
-                micStreamingTo = micStreamingTo,
-                pulsingTarget = pulsingTarget,
-                onOpenFeaturesGuide = onOpenFeaturesGuide,
-                onOpenWalkthrough = onOpenWalkthrough,
-                onPairNew = onPairNew,
-                onStopRinging = onStopRinging,
-                onStopMirror = onStopMirror,
-                onOpenWebcam = onOpenWebcam,
-                onStopWebcam = onStopWebcam,
-                onOpenRecorder = onOpenRecorder,
-                onStopRecorder = onStopRecorder,
-                onStopMic = onStopMic,
-                onStopKeyboardFromPc = onStopKeyboardFromPc,
-                onAcceptWebcamRequest = onAcceptWebcamRequest,
-                onDismissWebcamRequest = onDismissWebcamRequest,
-                onDeclineMicRequest = onDeclineMicRequest,
-                onAllowStorage = onAllowStorage,
-                onDismissStorageRequest = onDismissStorageRequest,
-            )
-        }
-
-        // Setup prompts, notices and transfers: under the device card and the controls after it.
-        val setupStack: (androidx.compose.foundation.lazy.LazyListScope.() -> Unit)? = if (editState.editing) {
-            null
-        } else {
-            {
-                homeSetupStack(
-                    state = state,
-                    appsShared = appsShared,
-                    setupHidden = setupHidden,
-                    crashCard = crashCard,
-                    updater = updater,
-                    showWhatsNewGuideBanner = showWhatsNewGuideBanner,
-                    showHiveInvite = showHiveInvite,
-                    communityInviteVisible = communityInviteVisible,
-                    backgroundServiceEnabled = backgroundServiceEnabled,
-                    pulsingTarget = pulsingTarget,
-                    onDismissWhatsNewGuide = onDismissWhatsNewGuide,
-                    onOpenFeaturesGuide = onOpenFeaturesGuide,
-                    onTryHive = onTryHive,
-                    onDismissHiveInvite = onDismissHiveInvite,
-                    onJoinDiscord = onJoinDiscord,
-                    onDismissCommunityInvite = onDismissCommunityInvite,
-                    onTurnOnBackgroundService = onTurnOnBackgroundService,
-                    onAccessChanged = onAccessChanged,
-                    onHideSetup = ::hideSetupCard,
-                    onCancelQueueItem = onCancelQueueItem,
-                    onCancelAllQueueItems = onCancelAllQueueItems,
-                    onRetryQueueItem = onRetryQueueItem,
-                    onClearFinishedQueueItems = onClearFinishedQueueItems,
-                    onAcceptTransfer = onAcceptTransfer,
-                    onCancelTransfer = onCancelTransfer,
-                    onPauseTransfer = onPauseTransfer,
-                    onResumeTransfer = onResumeTransfer,
-                    onClearFinishedTransfers = onClearFinishedTransfers,
-                )
-            }
-        }
-
-        if (activeDevice != null && activeLayout != null) {
-            val autoHidden = computeAutoHiddenIds(activeLayout, state, hasMedia = mediaEntries.isNotEmpty())
-            val effectiveAutoHidden = if (editState.editing) emptySet() else autoHidden
-            homeCardsList(
-                device = activeDevice,
-                kind = activeKind,
-                layout = activeLayout,
-                state = state,
-                editing = editState.editing,
-                reducedMotion = reducedMotion,
-                mediaEntries = mediaEntries,
-                soundPcs = soundPcs,
-                soundOnPcId = soundOnPcId,
-                soundOnPcName = soundOnPcName,
-                mirrorSession = mirrorSession,
-                micStreamingTo = micStreamingTo,
-                pulsingTarget = pulsingTarget,
-                flashCardId = editState.flashCardId,
-                flashTick = editState.flashTick,
-                onMoveCard = { cardId, delta ->
-                    val next = HomeLayoutRules.moveStep(activeLayout, cardId, delta, visibleLanes = 1, autoHiddenIds = effectiveAutoHidden)
-                    editState.commitEdit(next, persistLayout)
-                },
-                onResizeCard = { cardId, size ->
-                    val next = HomeLayoutRules.applySize(activeLayout, cardId, size, activeKind)
-                    editState.commitEdit(next, persistLayout)
-                },
-                onToggleFold = { cardId ->
-                    val entry = activeLayout.cards.firstOrNull { it.id == cardId }
-                    if (entry != null) {
-                        val next = HomeLayoutRules.setFolded(activeLayout, cardId, !entry.folded)
-                        persistLayout(next)
-                    }
-                },
-                onToggleAutoHide = { cardId ->
-                    val entry = activeLayout.cards.firstOrNull { it.id == cardId }
-                    if (entry != null) {
-                        val next = HomeLayoutRules.setAutoHide(activeLayout, cardId, !entry.autoHide, activeKind)
-                        editState.commitEdit(next, persistLayout)
-                    }
-                },
-                onChooseItems = { cardId ->
-                    editState.chooseCardId = cardId
-                },
-                onHideCard = { cardId ->
-                    val previous = activeLayout
-                    val next = HomeLayoutRules.hideCard(activeLayout, cardId, activeKind)
-                    if (editState.editing) {
-                        editState.commitEdit(next, persistLayout)
-                    } else {
-                        persistLayout(next)
-                        val cardTitle = resources.getString(homeCardTitleRes(cardId))
-                        val hiddenMsg = resources.getString(R.string.home_card_hidden_snackbar, cardTitle)
-                        val devId = activeDevice.id
-                        val kind = activeKind
-                        onShowUndoSnackbar(hiddenMsg, undoLabel) {
-                            HomeLayoutStore.save(context, devId, kind, previous)
-                        }
-                    }
-                },
-                onEnterEdit = ::enterEditMode,
-                onOpenAddCards = { editState.galleryOpen = true },
-                onResetLayout = handleReset,
-                onWake = onWake,
-                onSetReconnect = onSetReconnect,
-                onRemote = onRemote,
-                onDeck = onDeck,
-                onDesk = onDesk,
-                onWebcam = onWebcam,
-                onSendFiles = onSendFiles,
-                onSendFolder = onSendFolder,
-                onBrowsePcFiles = { browseFilesPcId = it },
-                onChat = onChat,
-                onSetPcAudio = onSetPcAudio,
-                onPhoneSoundOnPc = onPhoneSoundOnPc,
-                onStopSound = onStopMirror,
-                onToggleMic = { on -> if (on) onStartMic(activeDevice.id) else onStopMic() },
-                onSetPcRadio = onSetPcRadio,
-                onRecord = onRecord,
-                onRing = onRing,
-                onUnlock = onUnlock,
-                onPower = onPower,
-                onHibernate = onHibernate,
-                onShutdown = onShutdown,
-                onRestart = onRestart,
-                onRefreshLocalSend = onRefreshLocalSend,
-                onOpenClipboardHistory = { showClipboardHistory = true },
-                onOpenTimeline = { showTimeline = true },
-                onPcMediaCommand = { pc, player, action, position ->
-                    if (core != null) {
-                        if (action == app.nectarlink.core.MediaAction.SEEK && position != null) {
-                            core.pcMedia.seek(pc, player, position.toLong())
-                        } else {
-                            core.pcMedia.command(pc, player, action)
-                        }
-                    }
-                },
-                onPhoneMediaCommand = { player, action, position ->
-                    core?.phoneMedia?.control(player, action, position)
-                },
-                onPickPcOutput = { pc, output ->
-                    core?.setPcAudioOutput(pc, output)
-                },
-                afterLeadCards = setupStack,
-            )
-        } else {
-            setupStack?.invoke(this)
-            if (state.localsendEnabled) {
-                item(key = "home_card_${HomeCardIds.LOCAL_SEND}", contentType = "localsend") {
-                    Surface(
-                        shape = MaterialTheme.shapes.extraLarge,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    stringResource(R.string.localsend_card_title),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                IconButton(onClick = onRefreshLocalSend, modifier = Modifier.size(32.dp)) {
-                                    Icon(
-                                        painterResource(NectarIcons.Refresh),
-                                        contentDescription = stringResource(R.string.action_refresh),
-                                        modifier = Modifier.size(NectarIconSize.Md),
+                            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        stringResource(R.string.localsend_card_title),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.weight(1f),
                                     )
+                                    IconButton(onClick = onRefreshLocalSend, modifier = Modifier.size(32.dp)) {
+                                        Icon(
+                                            painterResource(NectarIcons.Refresh),
+                                            contentDescription = stringResource(R.string.action_refresh),
+                                            modifier = Modifier.size(NectarIconSize.Md),
+                                        )
+                                    }
                                 }
+                                LocalSendCardBody(peers = state.localsendPeers, onSendFiles = onSendFiles)
                             }
-                            LocalSendCardBody(peers = state.localsendPeers, onSendFiles = onSendFiles)
                         }
                     }
                 }
             }
         }
+        PendingClipNoticeHost(
+            clips = pendingClips,
+            visible = clipsPending && !snackbarShowing,
+            showPeerName = state.devices.size > 1,
+            reducedMotion = reducedMotion,
+            onResend = onRetryQueueItem,
+            onDismiss = onCancelQueueItem,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 16.dp, end = 16.dp, bottom = bottomInset + 8.dp)
+                // Kept while it's hidden behind a snackbar, so the list's end doesn't jump.
+                .onSizeChanged { if (it.height > 0) clipNoticeHeight = with(density) { it.height.toDp() } + 8.dp },
+        )
     }
 
     if (editState.galleryOpen && activeDevice != null && activeLayout != null) {
@@ -890,7 +861,6 @@ internal fun WhatsNewFeaturesGuideCard(
                 cornerRadius = 24.dp,
                 isGlass = isGlass,
                 baseColor = MaterialTheme.colorScheme.secondaryContainer,
-                tintColor = MaterialTheme.colorScheme.primary,
                 outlineColor = if (isGlass) MaterialTheme.colorScheme.outlineVariant else Color.Transparent,
             )
             .padding(18.dp),
@@ -933,7 +903,6 @@ internal fun CommunityInviteCard(onJoin: () -> Unit, onDismiss: () -> Unit) {
                 cornerRadius = 24.dp,
                 isGlass = isGlass,
                 baseColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                tintColor = MaterialTheme.colorScheme.primary,
                 outlineColor = if (isGlass) MaterialTheme.colorScheme.outlineVariant else Color.Transparent,
             )
             .padding(16.dp),
@@ -990,7 +959,6 @@ internal fun HiveInviteCard(onTry: () -> Unit, onDismiss: () -> Unit) {
                 cornerRadius = 24.dp,
                 isGlass = isGlass,
                 baseColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                tintColor = MaterialTheme.colorScheme.primary,
                 outlineColor = if (isGlass) MaterialTheme.colorScheme.outlineVariant else Color.Transparent,
             )
             .padding(16.dp),
@@ -1049,7 +1017,6 @@ internal fun NoPairedPcCard(
                 cornerRadius = 28.dp,
                 isGlass = isGlass,
                 baseColor = MaterialTheme.colorScheme.primaryContainer,
-                tintColor = MaterialTheme.colorScheme.primary,
                 outlineColor = if (isGlass) MaterialTheme.colorScheme.outlineVariant else Color.Transparent,
             )
             .padding(22.dp),
@@ -1291,7 +1258,6 @@ internal fun PermissionsSetupCard(
                 cornerRadius = 28.dp,
                 isGlass = isGlass,
                 baseColor = MaterialTheme.colorScheme.surfaceContainer,
-                tintColor = MaterialTheme.colorScheme.primary,
                 outlineColor = if (isGlass) MaterialTheme.colorScheme.outlineVariant else Color.Transparent,
             )
             // Same insets as Home's cards, so titles and right edges line up.
@@ -2072,12 +2038,27 @@ internal fun SendQueueCard(
     onRetry: (String) -> Unit,
     onClearFinished: () -> Unit,
 ) {
-    val items = state.sendQueue
+    // Clips have their own notice over the dock (#1197).
+    val items = remember(state.sendQueue) { state.sendQueue.filterNot { it.kind.isClipboard() } }
     if (items.isEmpty()) return
     val isGlass = LocalGlassTheme.current
     val hasActive = items.any { it.status is FfiQueueStatus.Waiting || it.status is FfiQueueStatus.Sending }
     val hasFinished = items.any { it.status is FfiQueueStatus.Failed || it.status is FfiQueueStatus.Expired }
     val showPeerChip = state.devices.size > 1
+    // Cancel all and Clear touch only what's on this card: a clip in its notice stays.
+    val clipsElsewhere = items.size != state.sendQueue.size
+    val cancelAll: () -> Unit = if (!clipsElsewhere) onCancelAll else {
+        {
+            items.filter { it.status is FfiQueueStatus.Waiting || it.status is FfiQueueStatus.Sending }
+                .forEach { onCancel(it.id) }
+        }
+    }
+    val clearFinished: () -> Unit = if (!clipsElsewhere) onClearFinished else {
+        {
+            items.filter { it.status is FfiQueueStatus.Failed || it.status is FfiQueueStatus.Expired }
+                .forEach { onCancel(it.id) }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -2086,7 +2067,6 @@ internal fun SendQueueCard(
                 cornerRadius = 28.dp,
                 isGlass = isGlass,
                 baseColor = MaterialTheme.colorScheme.surfaceContainer,
-                tintColor = MaterialTheme.colorScheme.primary,
                 outlineColor = if (isGlass) MaterialTheme.colorScheme.outlineVariant else Color.Transparent,
             )
             .padding(20.dp),
@@ -2102,7 +2082,7 @@ internal fun SendQueueCard(
             )
             if (hasActive) {
                 TextButton(
-                    onClick = onCancelAll,
+                    onClick = cancelAll,
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.heightIn(min = 28.dp),
                 ) {
@@ -2114,7 +2094,7 @@ internal fun SendQueueCard(
             }
             if (hasFinished) {
                 TextButton(
-                    onClick = onClearFinished,
+                    onClick = clearFinished,
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.heightIn(min = 28.dp),
                 ) {
@@ -2327,7 +2307,6 @@ internal fun TransfersCard(
                 cornerRadius = 28.dp,
                 isGlass = isGlass,
                 baseColor = MaterialTheme.colorScheme.surfaceContainer,
-                tintColor = MaterialTheme.colorScheme.primary,
                 outlineColor = if (isGlass) MaterialTheme.colorScheme.outlineVariant else Color.Transparent,
             )
             // Same insets and title as Home's cards, so the edges line up.
@@ -2836,10 +2815,15 @@ private fun TimelineRow(
                 }
                 if (canShowFolder) {
                     TextButton(onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                            )
+                        if (entry.incoming) {
+                            // Download/Nectarlink, in the file manager picked in Settings (#1162).
+                            app.nectarlink.android.files.ReceivedFolder.open(context)
+                        } else {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }
                         }
                     }) {
                         Text(stringResource(R.string.timeline_action_folder))

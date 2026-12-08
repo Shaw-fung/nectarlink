@@ -12,11 +12,15 @@ import app.nectarlink
 // true so nothing runs while hidden.
 Window {
     id: shelfWin
+    // Right-to-left languages (Arabic) mirror the whole window.
+    LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
+    LayoutMirroring.childrenInherit: true
+    objectName: "nectarShelf"
 
     title: qsTr("NectarLink Shelf")
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
     color: "transparent"
-    visible: true
+    visible: false
 
     readonly property int availW: Screen.desktopAvailableWidth > 0 ? Screen.desktopAvailableWidth : 1920
     readonly property int availH: Screen.desktopAvailableHeight > 0 ? Screen.desktopAvailableHeight : 1080
@@ -166,7 +170,8 @@ Window {
     }
 
     Component.onCompleted: {
-        Qt.callLater(() => AppController.styleShelfWindow())
+        AppController.styleShelfWindow()
+        visible = true
         if (!Theme.reduceMotion) {
             slideAnim.restart()
         }
@@ -279,10 +284,11 @@ Window {
                     width: parent.width
                     height: 36
 
-                    // Wayland ignores where we ask to put the window, so let it be dragged.
+                    // Wayland ignores where we ask to put the window, so let it be dragged
+                    // unless wlr-layer-shell anchors it to the screen edge.
                     DragHandler {
                         target: null
-                        enabled: Qt.platform.pluginName === "wayland"
+                        enabled: Qt.platform.pluginName === "wayland" && !AppController.layerShellSupported
                         onActiveChanged: if (active) shelfWin.startSystemMove()
                     }
 
@@ -317,13 +323,23 @@ Window {
                                 text: qsTr("Shelf")
                             }
 
-                            Txt {
-                                role: "caption"
-                                size: 11
-                                muted: true
+                            // The device it sends to, and another to pick
+                            // when there's more than one (#1167).
+                            ShelfDevicePicker {
+                                id: devicePicker
+                                width: Math.min(implicitWidth, 196)
+                                menu: deviceMenu
+                                devices: shelfWin.shelfData.devices || []
+                                currentId: shelfWin.shelfData.deviceId || ""
                                 text: shelfWin.shelfData.hasDevice
                                     ? shelfWin.shelfData.deviceName
                                     : qsTr("No phone connected")
+                                onPicked: (deviceId) => {
+                                    // What's waiting out its Undo goes where it was dropped.
+                                    if (shelfWin.undoPending)
+                                        shelfWin.commitPendingSend()
+                                    AppController.setShelfDevice(deviceId)
+                                }
                             }
                         }
                     }
@@ -1286,6 +1302,11 @@ Window {
                         }
                     }
                 }
+            }
+
+            // The devices to send to, opened from the name under the title.
+            ContextMenu {
+                id: deviceMenu
             }
         }
     }

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
+#![allow(unsafe_code)]
+
 use std::ffi::{CStr, c_char, c_int, c_uchar, c_void};
 use std::io::{Error, ErrorKind, Result};
 use std::ptr;
@@ -257,10 +260,6 @@ pub(crate) fn ensure_mf_started() -> Result<()> {
 }
 
 impl Decoder {
-    pub fn new() -> Result<Decoder> {
-        Self::new_for_codec("h264")
-    }
-
     pub fn new_for_codec(codec: &str) -> Result<Decoder> {
         ensure_mf_started()?;
         let (codec_name, c_name) = if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265")
@@ -364,6 +363,11 @@ impl Decoder {
             return decoder.on_gpu();
         }
         false
+    }
+
+    /// [`Decoder::on_gpu`] for the log: known as soon as the decoder is made.
+    pub fn gpu_known(&self) -> Option<bool> {
+        Some(self.on_gpu())
     }
 
     pub fn codec(&self) -> &str {
@@ -535,11 +539,6 @@ impl Decoder {
             }
         }
     }
-}
-
-pub(crate) fn supports_hevc_hardware() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| Decoder::new_gpu("h265").is_ok_and(|decoder| decoder.on_gpu()))
 }
 
 /// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into individual
@@ -1001,7 +1000,7 @@ mod tests {
 
     #[test]
     fn decoder_decodes_real_h264_keyframe_immediately() {
-        let mut dec = Decoder::new().expect("H.264 decoder should initialize on Linux");
+        let mut dec = Decoder::new_for_codec("h264").expect("H.264 decoder should initialize on Linux");
         let pics = dec.decode(SAMPLE_H264_KEYFRAME_64X64, 0).expect("H.264 keyframe should decode");
         assert_eq!(pics.len(), 1, "expected immediate zero-delay decoded frame");
         let pic = &pics[0];

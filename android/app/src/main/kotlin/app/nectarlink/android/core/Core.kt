@@ -330,10 +330,14 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
     private fun pushBatteryAndSignal() {
         val base = lastBattery ?: return
         val sig = lastSignal
+        // The phone's own charging limits, so its PCs alert at the same levels (#1219).
+        val limits = app.nectarlink.android.notifications.BatteryLimits.current(context)
         val merged = base.copy(
             cellBars = sig.cellBars,
             cellType = sig.cellType,
             wifiBars = sig.wifiBars,
+            unplugAt = limits.unplugAtForPc?.toUByte(),
+            plugInAt = limits.plugInAtForPc?.toUByte(),
         )
         if (merged != lastReportedBattery) {
             lastReportedBattery = merged
@@ -343,6 +347,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
 
     private val battery = BatteryMonitor(this.context) { battery ->
         lastBattery = battery
+        app.nectarlink.android.notifications.PhoneBatteryAlerts.onBattery(context, battery)
         pushBatteryAndSignal()
     }
     private val signal = SignalMonitor(this.context) { snapshot ->
@@ -747,6 +752,13 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 // Allow first Compose frame to draw before registering BroadcastReceivers and ContentObservers on Main.
                 delay(48L)
                 battery.start()
+                // New charging limits: the PCs hear them, and what's posted is checked again (#1219).
+                launch {
+                    app.nectarlink.android.notifications.BatteryLimits.flow(context).collect {
+                        pushBatteryAndSignal()
+                        app.nectarlink.android.notifications.PhoneBatteryAlerts.onLimits(context)
+                    }
+                }
                 accent.start()
                 network.start()
                 if (NotificationListener.hasAccess(context)) phoneMedia.start()
@@ -1179,6 +1191,8 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                         app.nectarlink.android.notifications.TaskNotifications.cancelRunning(context, event.id)
                     }
                     pcSpeakerPlayer.stopForPc(event.id)
+                    // A call heard on that PC is back on the phone now, not after QUIC gives up.
+                    CallAudioService.linkLost(event.id)
                     if (_pcMirrorConfig.value?.pcId == event.id) {
                         _pcMirrorConfig.value = null
                     }
@@ -1193,9 +1207,9 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 // new connection: the round-trip time changes every few heartbeats on
                 // Wi-Fi, and redoing all this each time cost battery for nothing.
                 val link = event.link
+                if (LinkChanges.sameConnection(previousLink, link, previousSession, session)) return
                 // Listening for a PC's beacon depends on the path (#862).
                 proximityMonitor?.poke()
-                if (LinkChanges.sameConnection(previousLink, link, previousSession, session)) return
                 // After the state has the new link: learn the network, or count the wait (#397).
                 onDialing {
                     learnNetwork(link)
@@ -1207,6 +1221,8 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                     // Maybe updated while away: it may take notes now.
                     _chatUnsupported.update { it - event.id }
                     retryWaitingRecordings(event.id)
+                    // A clip that failed while it was away goes again (#1197).
+                    settleQueuedClips(event.id, mayResend = true)
                     // Plugged into a PC with USB debugging allowed: it can start Elevated.
                     if (!Elevated.running) scope.launch(Dispatchers.IO) { Elevated.startOverUsb() }
                     scope.launch(Dispatchers.Default) {
@@ -1261,11 +1277,8 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 scope.launch(discoveryPace) { if (pairingScreenOpen) acceptPairing(true) }
             }
             is Event.ClipboardReceived -> scope.launch(Dispatchers.IO) { onClipboardReceived(event.id) }
-            is Event.ClipboardHistoryChanged -> scope.launch(Dispatchers.IO) {
-                refreshClipboardHistory()
-                refreshTimeline()
-            }
-            is Event.TimelineChanged -> scope.launch(Dispatchers.IO) { refreshTimeline() }
+            is Event.ClipboardHistoryChanged -> clipboardHistoryReload.request()
+            is Event.TimelineChanged -> timelineReload.request()
             // Also on the timeline (TimelineChanged follows); a notification unless its chat is open.
             is Event.ChatReceived -> app.nectarlink.android.chat.ChatNotifications.show(
                 context,
@@ -1337,7 +1350,10 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
         }
         // Out of the app's cache, into Downloads, then tell the user.
         scope.launch(Dispatchers.IO) {
-            val published = done.saved.flatMap { ReceivedFiles.publish(context, java.io.File(it)) }
+            if (transfer.shareOnArrival) pruneOldTempCaches()
+            val published = done.saved.flatMap {
+                ReceivedFiles.publish(context, java.io.File(it), forSharing = transfer.shareOnArrival)
+            }
             if (published.isNotEmpty()) {
                 if (published.size == 1 && transfer.files <= 1u && !transfer.recording) {
                     val first = published.first()
@@ -1576,6 +1592,14 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
     /** Gives the call's sound back to this phone and tells [pcId]. */
     fun callAudioStop(pcId: String) {
         command { it.callAudioStop(pcId) }
+    }
+
+    /**
+     * The phone stopped letting NectarLink reach the call's sound while the call went on
+     * (#1183): the sound is back on this phone, and [pcId] is told why, so it says so.
+     */
+    fun callAudioLost(pcId: String) {
+        command { it.callAudioLost(pcId) }
     }
 
     /**
@@ -1985,6 +2009,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                         }
                         prev.copy(sendQueue = merged)
                     }
+                    resendFailedClips(items)
                 }
             } finally {
                 refreshQueueRunning.set(false)
@@ -2024,6 +2049,85 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             startJob?.join()
             runCatching { node?.clearFinishedQueueItems(peerId) }
             refreshSendQueue()
+        }
+    }
+
+    // ---- Clips left in the queue (#1197) ----
+
+    /** When a clip last started on its way to each PC: a clip queued for it before then is old. */
+    private val clipSentAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Clips already sent again by themselves, with the connection (session epoch) it was on:
+     * once per connection, so another failure waits for Resend or Dismiss, or the next one.
+     */
+    private val clipsResent = java.util.concurrent.ConcurrentHashMap<String, ULong>()
+
+    /** PCs whose queued clips are being looked at now, so a burst of queue changes looks once. */
+    private val clipsSettling: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** A clip went to [pcId] (or was queued for it), started at [startedAtMs]. */
+    private fun noteClipSent(pcId: String, startedAtMs: Long) {
+        clipSentAtMs.merge(pcId, startedAtMs, ::maxOf)
+        settleQueuedClips(pcId, mayResend = false)
+    }
+
+    /** A clip that failed for a PC that's here gets its one more go on this connection. */
+    private fun resendFailedClips(queue: List<QueueItemUi>) {
+        // Sent or gone from the queue: nothing to remember about it.
+        val queued = queue.map { it.id }.toSet()
+        clipsResent.keys.retainAll(queued)
+        val online = _state.value.devices.filter { it.online }.map { it.id }.toSet()
+        queue.filter {
+            it.kind.isClipboard() && it.status is FfiQueueStatus.Failed && it.peerId in online &&
+                clipsResent[it.id] == null
+        }
+            .map { it.peerId }
+            .distinct()
+            .forEach { settleQueuedClips(it, mayResend = true) }
+    }
+
+    /**
+     * Drops the clips queued for [pcId] that something newer replaced and, when [mayResend],
+     * sends a failed one again while [pcId] is connected ([ClipboardResend]).
+     */
+    private fun settleQueuedClips(pcId: String, mayResend: Boolean) {
+        if (mayResend && !clipsSettling.add(pcId)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                startJob?.join()
+                if (mayResend) {
+                    // A link that just came up, or the try that just failed on it: give it a
+                    // moment first.
+                    delay(CLIP_RESEND_SETTLE_MS)
+                }
+                val currentNode = node ?: return@launch
+                // Which connection this is; none while the PC is away, and then nothing goes again.
+                val epoch = if (mayResend) runCatching { currentNode.sessionEpoch(pcId) }.getOrNull() else null
+                val queue = runCatching { currentNode.sendQueue(pcId).map { it.toUi() } }.getOrNull() ?: return@launch
+                val plan = ClipboardResend.plan(
+                    queue = queue,
+                    peerId = pcId,
+                    nowMs = System.currentTimeMillis(),
+                    lastSentAtMs = clipSentAtMs[pcId],
+                    resent = clipsResent.filterValues { it == epoch }.keys,
+                    mayResend = epoch != null,
+                )
+                if (plan.isEmpty) return@launch
+                for (id in plan.drop) {
+                    clipsResent.remove(id)
+                    runCatching { currentNode.cancelQueueItem(id) }
+                        .onFailure { Log.d(TAG, "old clip not dropped from the queue: $it") }
+                }
+                if (plan.resend != null && epoch != null) {
+                    clipsResent[plan.resend] = epoch
+                    runCatching { currentNode.retryQueueItem(plan.resend) }
+                        .onFailure { Log.d(TAG, "failed clip not sent again: $it") }
+                }
+                refreshSendQueue()
+            } finally {
+                if (mayResend) clipsSettling.remove(pcId)
+            }
         }
     }
 
@@ -2327,7 +2431,9 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             startJob?.join()
             val currentNode = node ?: return@launch
             for (pc in autoClipboardTargets()) {
+                val startedAtMs = System.currentTimeMillis()
                 runCatching { currentNode.sendClipboardPrivate(pc.id, text) }
+                    .onSuccess { noteClipSent(pc.id, startedAtMs) }
                     .onFailure { Log.d(TAG, "private clip not sent to ${pc.id}") }
             }
         }
@@ -2368,7 +2474,9 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             startJob?.join()
             val currentNode = node ?: return@launch
             for (pc in autoClipboardTargets()) {
+                val startedAtMs = System.currentTimeMillis()
                 runCatching { currentNode.sendClipboardRich(pc.id, text, html, null) }
+                    .onSuccess { noteClipSent(pc.id, startedAtMs) }
                     .onFailure { Log.d(TAG, "auto clipboard not sent to ${pc.id}: $it") }
             }
         }
@@ -2405,7 +2513,11 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 val image = (PhoneClipboard.readImage(context, uri) as? PhoneClipboard.ImageResult.Ready)?.image ?: return@withLock
                 for (pc in autoClipboardTargets()) {
                     if (!stillAllowed()) break
-                    if (pc.id in targets) runCatching { currentNode.sendClipboardImageLive(pc.id, image.mime, image.bytes) }
+                    if (pc.id in targets) {
+                        val startedAtMs = System.currentTimeMillis()
+                        runCatching { currentNode.sendClipboardImageLive(pc.id, image.mime, image.bytes) }
+                            .onSuccess { noteClipSent(pc.id, startedAtMs) }
+                    }
                 }
             }
         }
@@ -2448,8 +2560,11 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
         var failure: String? = null
         for (pc in pcs) {
             val wasOnline = pc.online
+            val startedAtMs = System.currentTimeMillis()
             try {
                 send(node, pc.id)
+                // Went or was queued: a clip still queued from before is old now (#1197).
+                noteClipSent(pc.id, startedAtMs)
                 if (wasOnline) {
                     sentTo += pc.name
                 } else {
@@ -2485,6 +2600,13 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
         }
         return if (sentTo.isNotEmpty()) context.getString(R.string.clip_sent_to, sentTo.joinToString()) else failure.orEmpty()
     }
+
+    /** Reloads for a burst of clips, one at a time (#1217). */
+    private val clipboardHistoryReload = Coalesced(scope, Dispatchers.IO) {
+        refreshClipboardHistory()
+        refreshTimeline()
+    }
+    private val timelineReload = Coalesced(scope, Dispatchers.IO) { refreshTimeline() }
 
     private fun refreshClipboardHistory() {
         val currentNode = node ?: return
@@ -2713,6 +2835,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
 
     private fun pruneOldTempCaches() {
         val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+        ReceivedFiles.pruneShareCache(context, cutoff)
         listOf("continuity_camera", "clipboard").forEach { dirName ->
             java.io.File(context.cacheDir, dirName).listFiles()?.forEach { file ->
                 if (file.isFile && file.lastModified() in 1 until cutoff) {
@@ -2770,8 +2893,10 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
     fun clearReceivedFileHistory() {
         scope.launch(Dispatchers.IO) {
             startJob?.join()
-            java.io.File(context.cacheDir, "received").listFiles()?.forEach { file ->
-                runCatching { file.deleteRecursively() }
+            listOf("received", ReceivedFiles.SHARE_CACHE).forEach { dirName ->
+                java.io.File(context.cacheDir, dirName).listFiles()?.forEach { file ->
+                    runCatching { file.deleteRecursively() }
+                }
             }
             _state.update { s -> s.copy(transfers = s.transfers.filterNot { it.isFinished() }) }
             runCatching { node?.clearReceivedFileHistory() }.onFailure {
@@ -2789,7 +2914,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             val failed = runCatching { node?.clearAllLocalData() }
                 .onFailure { Log.w(TAG, "couldn't clear local data", it) }
                 .isFailure
-            listOf("mms", "continuity_camera", "clipboard", "received").forEach { dirName ->
+            listOf("mms", "continuity_camera", "clipboard", "received", ReceivedFiles.SHARE_CACHE).forEach { dirName ->
                 java.io.File(context.cacheDir, dirName).listFiles()?.forEach { file ->
                     runCatching { file.deleteRecursively() }
                 }
@@ -2961,11 +3086,11 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             (if (Elevated.hasCapability(NectarlinkServiceContract.CAP_APP_VIRTUAL_DISPLAY) &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                     context.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)) {
-                if (Elevated.supportsAppProfiles) {
-                    listOf("mirror.virtual_display", "mirror.app_profiles")
-                } else {
-                    listOf("mirror.virtual_display")
-                }
+                listOf("mirror.virtual_display") +
+                    (if (Elevated.supportsAppProfiles) listOf("mirror.app_profiles") else emptyList()) +
+                    // A clicked notification's own screen in its app's window (#879): from
+                    // Android 12, which says whether its intent starts an activity.
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) listOf("mirror.notification_link") else emptyList())
             } else {
                 emptyList()
             }) +
@@ -3031,11 +3156,17 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
      */
     fun reconnectNow() {
         start()
+        // A PC at the edge of Bluetooth range can appear again and again.
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastReconnectNow < RECONNECT_CHECK_EVERY_MS) return
+        lastReconnectNow = now
         scope.launch {
             node?.networkChanged()
             if (!Elevated.running) Elevated.start()
         }
     }
+
+    private var lastReconnectNow = Long.MIN_VALUE / 2
 
     /**
      * Elevated while the wireless debugging helper runs, Assist when the
@@ -4016,6 +4147,8 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
         const val OWN_NAME_MAX = 64
         /** How long a PC may be away before its running tasks come off this phone. */
         const val TASKS_AWAY_MS = 30 * 60_000L
+        /** How long a PC that just connected has before a failed clip is sent to it again (#1197). */
+        const val CLIP_RESEND_SETTLE_MS = 2_000L
         /** The most entries the core gives in one page (`MAX_TIMELINE_PAGE_LIMIT`). */
         const val CHAT_PAGE = 250
         /** How often, at most, waking the screen checks the connections. */

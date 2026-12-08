@@ -61,7 +61,8 @@ pub struct CrashRecord {
     /// The version code (the phone's): builds with one version name told apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<u64>,
-    /// How the phone's memory looked when it ran out (an `OutOfMemoryError`):
+    /// How the phone's memory looked when it ran out (an `OutOfMemoryError`),
+    /// or what the PC's process held when the system refused it a thread:
     /// sizes in MB and counts, never contents. Not part of the signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
@@ -90,6 +91,24 @@ struct Config {
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
+
+/// How the app describes its threads and memory, for a panic from the
+/// system refusing a thread ([`set_resource_probe`]).
+static RESOURCES: OnceLock<fn() -> Option<String>> = OnceLock::new();
+
+/// Sets how a panic from the system refusing a new thread notes what the
+/// process held then (threads, handles, memory: counts and sizes only), so
+/// a report tells a leak from a PC short of memory (#1222). Only the first
+/// call counts.
+pub fn set_resource_probe(probe: fn() -> Option<String>) {
+    let _ = RESOURCES.set(probe);
+}
+
+/// Whether a panic's message, as raised, says the system wouldn't start a
+/// thread: std's `thread::spawn` or tokio's blocking pool.
+fn out_of_threads(message: &str) -> bool {
+    message.starts_with("failed to spawn thread") || message.starts_with("OS can't spawn worker thread")
+}
 
 /// Marks this run as started (in `dir`, by this `version`) and returns how
 /// the one before ended, if there was one. Also where [`record`] and the
@@ -158,7 +177,10 @@ fn install_panic_hook_now() {
         let formatted = info.payload().downcast_ref::<String>().map(String::as_str);
         let thread = std::thread::current().name().map(str::to_owned);
         let version = CONFIG.get().map_or("", |c| c.version.as_str());
-        let record = panic_record(location.as_deref(), fixed, formatted, thread, version, now());
+        let mut record = panic_record(location.as_deref(), fixed, formatted, thread, version, now());
+        if out_of_threads(formatted.or(fixed).unwrap_or_default()) {
+            record.memory = RESOURCES.get().and_then(|probe| probe());
+        }
         // log-ok: the message is the record's, already cut to its fixed part.
         tracing::error!(sig = %record.sig, location = %record.location, "panic: {}", record.message);
         if let Some(config) = CONFIG.get() {
@@ -193,8 +215,16 @@ fn panic_record(
     let location = location.map(normalize_location).unwrap_or_else(|| "<unknown>".to_owned());
     // Without the line, so a moved line is still the same bug.
     let place = location.split(':').next().unwrap_or("");
+    let sig = signature(&["panic", place, &message]);
+    // An OS error's number and kind say which failure it was (#1188); they're
+    // numbers and a fixed word, never anything of the user's. Not part of the
+    // signature, so one bug stays one issue whatever error set it off.
+    let message = match formatted.filter(|_| fixed.is_none()).and_then(os_error) {
+        Some(os) => format!("{message} ({os})"),
+        None => message,
+    };
     CrashRecord {
-        sig: signature(&["panic", place, &message]),
+        sig,
         kind: "panic".to_owned(),
         location,
         message,
@@ -206,6 +236,30 @@ fn panic_record(
         build: None,
         memory: None,
     }
+}
+
+/// The OS error in a formatted panic message, as "os error 10055, Uncategorized":
+/// from an `io::Error` printed with `{:?}` (`Os { code: 10055, kind: Uncategorized, … }`)
+/// or `{}` (`… (os error 10055)`). Only the digits and the kind's ASCII letters are
+/// kept, never the message beside them.
+fn os_error(text: &str) -> Option<String> {
+    fn digits(s: &str) -> Option<&str> {
+        let s = s.trim_start_matches('-');
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        (end > 0 && end <= 12).then(|| &s[..end])
+    }
+    let code = text
+        .find("Os { code: ")
+        .and_then(|i| digits(&text[i + "Os { code: ".len()..]))
+        .or_else(|| text.rfind("(os error ").and_then(|i| digits(&text[i + "(os error ".len()..])))?;
+    let kind = text.find(", kind: ").map(|i| &text[i + ", kind: ".len()..]).and_then(|rest| {
+        let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        (1..=40).contains(&end).then(|| &rest[..end])
+    });
+    Some(match kind {
+        Some(kind) => format!("os error {code}, {kind}"),
+        None => format!("os error {code}"),
+    })
 }
 
 /// The whole of cxx's "panic in ffi function `label`, aborting.", the
@@ -460,6 +514,44 @@ mod tests {
         assert!(!r.message.contains("0712"));
         let bare = panic_record(None, None, Some("Mum said hi"), None, "0.1.6", 1);
         assert_eq!(bare.message, "<details hidden>");
+    }
+
+    #[test]
+    fn an_os_error_keeps_its_number_and_kind_only() {
+        let debug = r#"unexpected error when polling the I/O driver: Os { code: 10055, kind: Uncategorized, message: "An operation on a socket could not be performed because C:\Users\Mum" }"#;
+        let r = panic_record(Some("tokio/src/runtime/io/driver.rs:9:5"), None, Some(debug), None, "0.1.7", 1);
+        assert_eq!(
+            r.message,
+            "unexpected error when polling the I/O driver: <details hidden> (os error 10055, Uncategorized)"
+        );
+        assert!(!r.message.contains("Mum"));
+        let plain =
+            panic_record(None, None, Some("bind failed: Access is denied. (os error 5)"), None, "0.1.7", 1);
+        assert_eq!(plain.message, "bind failed: <details hidden> (os error 5)");
+        // The same bug with another error code is still one signature.
+        let other = panic_record(
+            Some("tokio/src/runtime/io/driver.rs:9:5"),
+            None,
+            Some(
+                "unexpected error when polling the I/O driver: Os { code: 10022, kind: InvalidInput, message: \"x\" }",
+            ),
+            None,
+            "0.1.7",
+            1,
+        );
+        assert_eq!(other.sig, r.sig);
+        assert_eq!(os_error("no error here"), None);
+        assert_eq!(os_error("Os { code: 12345678901234567890, kind: X }"), None, "too long to be a code");
+    }
+
+    #[test]
+    fn a_thread_the_system_refused_is_told_apart() {
+        assert!(out_of_threads(
+            r#"failed to spawn thread: Os { code: 8, kind: OutOfMemory, message: "Not enough memory resources are available to process this command." }"#
+        ));
+        assert!(out_of_threads("OS can't spawn worker thread: Not enough memory resources (os error 8)"));
+        assert!(!out_of_threads("bind failed: Access is denied. (os error 5)"));
+        assert!(!out_of_threads(""));
     }
 
     #[test]

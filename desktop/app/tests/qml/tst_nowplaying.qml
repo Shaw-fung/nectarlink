@@ -32,6 +32,20 @@ Item {
     SignalSpy { id: picked; target: card; signalName: "playerSelected" }
     SignalSpy { id: listPicked; target: card; signalName: "listPlayerPicked" }
     SignalSpy { id: moved; target: card; signalName: "playerMoved" }
+    SignalSpy { id: sourcePicked; target: card; signalName: "sourceSelected" }
+
+    // Stands in for Home, which opens the player on a large card.
+    property bool bigCard: false
+
+    // The page behind the card: counts the wheel turns that reach it.
+    MouseArea {
+        id: behind
+        anchors.fill: parent
+        z: -1
+        acceptedButtons: Qt.NoButton
+        property int wheels: 0
+        onWheel: (wheel) => wheels++
+    }
 
     function player(device, id, app, playing, extra) {
         const p = { id: id, app: app, playing: playing, device: device, deviceName: "", title: "", artist: "",
@@ -97,11 +111,11 @@ Item {
             card.app = "AIMP"
             card.title = "Song"
             card.artist = "Artist"
-            card.expanded = false
+            card.expandedChoice = null
+            card.expanded = Qt.binding(() => Preferences.mediaLayout === "full")
             card.pcPlayers = []
             card.duration = -1
             card.position = -1
-            card.expanded = false
         }
 
         // The card's height animates; give it time to settle.
@@ -135,6 +149,36 @@ Item {
             card.width = 250
             waitForRendering(card)
             verify(!header.sourceWords && !word.visible, "icons only, nothing runs under the buttons")
+            card.width = 440
+            card.hasMultipleSources = false
+        }
+
+        // With every header button showing, the extras step aside so the
+        // Phone / PC switch is never cut off under them (#1207).
+        function test_a_narrow_player_never_cuts_off_the_source_switch() {
+            card.hasMultipleSources = true
+            const header = findByObjectName("playerHeader")
+            const pill = findByObjectName("sourcePill")
+            const actions = findByObjectName("headerActions")
+            const artwork = findByObjectName("artworkSyncBtn")
+            card.width = 900
+            waitForRendering(card)
+            verify(!header.extrasStepAside, "room for everything")
+            const artworkShown = artwork.visible
+            let steppedAside = false
+            for (const w of [320, 250, 200, 170]) {
+                card.width = w
+                waitForRendering(card)
+                const pillRight = pill.mapToItem(header, pill.width, 0).x
+                const actionsLeft = actions.mapToItem(header, 0, 0).x
+                verify(pillRight <= actionsLeft, "at " + w + ": switch ends at " + pillRight + ", buttons start at " + actionsLeft)
+                steppedAside = steppedAside || header.extrasStepAside
+            }
+            verify(steppedAside, "the extras stepped aside when it got tight")
+            verify(!artwork.visible, "the artwork button among them")
+            card.width = 900
+            waitForRendering(card)
+            compare(artwork.visible, artworkShown, "and comes back with room")
             card.width = 440
             card.hasMultipleSources = false
         }
@@ -338,6 +382,23 @@ Item {
             compare(after.name, "Two")
         }
 
+        // A plain wheel turn over the Phone/PC switch scrolls the page; a
+        // sideways or Shift turn switches the source.
+        function test_plain_wheel_over_the_source_switch_reaches_the_page() {
+            card.hasMultipleSources = true
+            waitForRendering(card)
+            verify(card.sourceSwitch)
+            behind.wheels = 0
+            sourcePicked.clear()
+            mouseWheel(card, card.width / 2, 12, 0, -120)
+            compare(behind.wheels, 1, "a plain turn goes on to the page")
+            compare(sourcePicked.count, 0)
+            mouseWheel(card, card.width / 2, 12, 0, 120, Qt.NoButton, Qt.ShiftModifier)
+            compare(behind.wheels, 1, "Shift with the wheel stays on the card")
+            compare(sourcePicked.count, 1)
+            compare(sourcePicked.signalArguments[0][0], "phone")
+        }
+
         function test_list_view_hides_chips_and_source_switch() {
             card.hasMultipleSources = true
             card.pcPlayers = [{ id: "spotify", app: "Spotify", playing: false }, { id: "aimp", app: "AIMP", playing: true }]
@@ -439,6 +500,44 @@ Item {
             Preferences.mediaLayout = "full"
             waitForRendering(card)
             verify(expanded.visible && volumeRow.visible, "Full layout opens with volume bar")
+        }
+
+        // A layout change and the chevron leave the parent's binding of
+        // `expanded` in place: resizing the Home card still opens and closes
+        // the player afterwards.
+        function test_layout_change_keeps_the_parents_expanded_binding() {
+            root.bigCard = false
+            card.expanded = Qt.binding(() => root.bigCard || Preferences.mediaLayout === "full")
+            const volumeRow = root.findByObjectName("mediaVolumeRow")
+            verify(volumeRow !== null)
+            verify(!card.expandedShown)
+
+            Preferences.mediaLayout = "full"
+            verify(card.expandedShown, "the Full layout opens the player")
+            Preferences.mediaLayout = "compact"
+            verify(!card.expandedShown)
+
+            root.bigCard = true
+            verify(card.expanded && card.expandedShown, "a large card still opens the player")
+            waitForRendering(card)
+            verify(volumeRow.visible)
+            root.bigCard = false
+            verify(!card.expanded && !card.expandedShown, "and a smaller one closes it")
+
+            // The chevron flips what shows without writing `expanded`...
+            card.toggleExpanded()
+            verify(card.expandedShown)
+            verify(!card.expanded)
+            // ...and the next resize applies again.
+            root.bigCard = true
+            verify(card.expandedShown)
+            card.toggleExpanded()
+            verify(!card.expandedShown)
+            root.bigCard = false
+            verify(!card.expandedShown)
+            root.bigCard = true
+            verify(card.expandedShown, "the binding still drives the card")
+            root.bigCard = false
         }
 
         // #1109: Active player at bottom places other players above it in list view.
