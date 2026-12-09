@@ -67,12 +67,14 @@ QtObject {
     property string trayHover: "off"
     property bool mediaTray: false
     property bool mediaTrayKeep: false
+    property string mediaTrayHover: "flyout"
     property string mediaTrayLeftClick: "play_pause"
     property string mediaTrayDoubleClick: "play_pause"
     property string mediaTrayMiddleClick: "next"
     property string mediaTrayMiddleDoubleClick: "previous"
     property string callMedia: "pause"
     property bool callMediaSkipQuiet: true
+    property string notificationMedia: "nothing"
     property string newSettings: "[]"
     property var seenSections: []
     function markNewSettingsSeen(section) { seenSections = seenSections.concat([section]) }
@@ -123,7 +125,15 @@ QtObject {
               items: ["mirror", "sendFiles", "sendClipboard", "findPhone"] },
             { id: "notifications", sizes: ["s", "m", "l"], wide: true, hideable: true, autoHide: false, items: [] },
             { id: "chat", sizes: ["s", "m", "l"], wide: false, hideable: true, autoHide: false, items: [] },
-            { id: "typeOnPhone", sizes: ["s", "m"], wide: false, hideable: true, autoHide: false, items: [] }
+            { id: "typeOnPhone", sizes: ["s", "m"], wide: false, hideable: true, autoHide: false, items: [] },
+            // The live cards: there only while something is going on. Not
+            // in this default, as in a layout saved before they could be
+            // arranged; tst_homelivecards gives a phone the layout Rust
+            // loads that as, with them at the top.
+            { id: "call", sizes: ["m"], wide: true, hideable: false, autoHide: false, items: [] },
+            { id: "webcam", sizes: ["s", "m"], wide: true, hideable: false, autoHide: false, items: [] },
+            { id: "sendQueue", sizes: ["s", "m"], wide: true, hideable: false, autoHide: false, items: [] },
+            { id: "transfers", sizes: ["s", "m"], wide: true, hideable: false, autoHide: false, items: [] }
         ],
         default: {
             v: 1, columns: 2, weights: { "2": [3, 2], "3": [2, 1, 1] }, grid: 12,
@@ -422,8 +432,16 @@ QtObject {
     function ringSoundPatterns() { return "" }
     function saveObs(port, password, replacePassword) {}
     property bool sendToMenu: false
-    function setAutomationRuleEnabled(ruleId, enabled) {}
-    function setFolderSyncRuleEnabled(ruleId, enabled) {}
+    function setAutomationRuleEnabled(ruleId, enabled) {
+        automationRulesJson = JSON.stringify(JSON.parse(automationRulesJson || "[]")
+            .map((r) => r.id === ruleId ? Object.assign({}, r, { enabled: enabled }) : r))
+    }
+    function setFolderSyncRuleEnabled(ruleId, enabled) {
+        folderSyncRulesJson = JSON.stringify(JSON.parse(folderSyncRulesJson || "[]")
+            .map((r) => r.id === ruleId ? Object.assign({}, r, { enabled: enabled }) : r))
+    }
+    // The system refused a switch's change (`startWithWindows`).
+    signal switchFailed(string key, string reason)
     function setNickname(deviceId, nickname) {}
     property bool sharePcStorage: false
     property string shelfHotkey: ""
@@ -437,6 +455,14 @@ QtObject {
     property bool syncWifiOnly: false
     function testObs() {}
     property int timelineRetentionDays: 30
+    property int chatRetentionDays: 0
+    // What chatNotesOlderThan answers, and the days it was last asked about.
+    property int chatNotesToDelete: 0
+    property int chatNotesAskedDays: -1
+    function chatNotesOlderThan(days) {
+        chatNotesAskedDays = days
+        return chatNotesToDelete
+    }
     property bool trayOneColour: false
     property string typeOtpHotkey: ""
     property bool typeOtpHotkeyOn: false

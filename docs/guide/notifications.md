@@ -10,7 +10,7 @@ NectarLink mirrors your phone's notifications to your PC in real time. You can r
 
 | Requirement | Details |
 | :--- | :--- |
-| **Android Permission** | **Notification access** (`Settings › Permissions › Notifications › Show notifications on your PC`). On Android 13+, if the switch is grayed out, open **App info › Allow restricted settings** first. |
+| **Android Permission** | **Notification access** (`Settings › Notifications › Show notifications on your PC`). On Android 13+, if the switch is grayed out, open **App info › Allow restricted settings** first. |
 | **Android Power Level** | `Standard` for all regular notifications, inline replies, actions, and Live Updates. `Elevated` is required on Android 15 and newer if you want to receive notifications that Android's Enhanced Confirmation Mode marks as sensitive (such as SMS one-time verification codes). |
 | **Per-Device Toggle** | **Notifications** (enabled by default in **Settings › Notifications** on the PC). |
 | **Network** | Local network, USB cable, or **Connect over mobile data**. |
@@ -83,7 +83,7 @@ They arrive on connected phones in the **PC notifications** channel.
 
 Your phone can keep its notifications from a PC while you're away from it, so they don't pop up on a screen nobody is watching. It's set on the phone, for each PC:
 
-1. In NectarLink on the phone, open **Settings › PCs** and tap the PC.
+1. In NectarLink on the phone, open **Settings** and tap the PC under **Your devices**.
 2. Under **When you're away from <PC>**, turn on **Hide notifications while I'm away**.
 3. Pick **How near**:
    - **In the same room**: the phone listens for the PC's Bluetooth signal. Needs Android 12 or newer, the **Nearby devices** permission, and a PC that can send the signal (Windows, Linux with BlueZ, or a Mac).
@@ -101,6 +101,7 @@ All notification settings live in **Settings › Notifications** (and **Settings
 - **Follow phone Do not disturb** (`Settings › Notifications`, default: **Off**): When turned on, your PC silences popup toasts whenever your phone is in Do Not Disturb mode. Notifications still arrive quietly in the NectarLink feed so you can read them when you want. Incoming calls (phone calls and calls in apps like Telegram) follow your phone the same way: a call your phone's Do Not Disturb lets through, such as a starred contact or a repeat caller if you allow those, still pops up on the PC, and the rest only show on Home and in your missed calls.
 - **Badge counts** (`Settings › Notifications`, default: **New since you looked**): What the badge on **Notifications** in the left rail counts. **New since you looked** counts what came since you last opened **Notifications** or a notification; **Everything on the phone** counts every notification still on the phone that you can clear.
 - **Keep pop-ups paused after a restart** (`Settings › Notifications`, default: **Off**): **Pause pop-ups** on Home normally lasts until NectarLink quits. With this on, it stays paused through restarts until you press **Resume pop-ups**.
+- **Media during notification sounds** (`Settings › Notifications`, default: **Nothing**): When a notification makes a sound on your phone, music or video playing on the PC pauses (**Pause**) or its volume goes down to a quarter (**Lower the volume**), and comes back a moment after the last sound. The phone only says so for notifications that really made a sound: not silent ones, not ones Do Not Disturb holds back, and not while the ringer is on vibrate or silent. During a call, **Media during calls** decides instead. The PC only does it for notifications it would pop up, so an app set to **No pop-ups**, paused pop-ups and **Quiet while this PC is locked** leave the media alone. Needs Android 10 or later on the phone.
 - **Notification profile on Home**: From the Phone Controls card on PC Home, you can switch your phone's notification profile between **All**, **Priority only** (Do Not Disturb), and **Silent**.
 - **Forward PC notifications** (`Settings › Notifications`, default: **Off**): Sends the PC's alerts to connected phones. On Linux that's other apps' notifications; on Windows and macOS only your automations' alerts (see above).
 - **Quiet hours** (`Settings › Notifications`): Opens Windows **System › Notifications** settings so you can configure automatic Focus / Do Not Disturb schedules on Windows 11.

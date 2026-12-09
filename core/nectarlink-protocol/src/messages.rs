@@ -1036,6 +1036,9 @@ pub struct Notification {
     /// Arrived without sound or pop-up on the phone.
     #[serde(default)]
     pub silent: bool,
+    /// The sender detected a sound for this post. Absent on older senders.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sounded: bool,
     /// The phone won't let it be dismissed (ongoing, or marked no-clear):
     /// Clear all leaves it, and it has no dismiss of its own. Phones before
     /// this field say nothing, which reads as dismissable.
@@ -1714,6 +1717,10 @@ pub mod mirror {
     pub const TOUCH_MULTI: &str = "mirror.touch.multi";
     /// The highest finger a `mirror.input` touch may name (ten in all).
     pub const MAX_POINTER: u8 = 9;
+    /// Offered by PCs that take the stylus of a phone viewing their screen
+    /// as a pen tablet: pressure, tilt, hover, side buttons and eraser, in
+    /// pen datagrams (`crate::pen`, docs/protocol/mirror.md §4.2).
+    pub const PEN: &str = "mirror.pen";
     /// The session of the phone's own screen; app windows have others.
     pub const SCREEN: u32 = 0;
     /// Apps in a `mirror.apps` answer, at most.
@@ -7424,6 +7431,7 @@ name"
             actions: vec![NotificationAction { id: "0".into(), title: "Reply".into(), reply: true }],
             silent: false,
             ongoing: false,
+            sounded: false,
             icon: Some(vec![0x89, b'P', b'N', b'G']),
             image: None,
             live: None,
@@ -7444,6 +7452,20 @@ name"
             Envelope::new(types::NOTIFY_POSTED, &Notification { ongoing: true, ..notification() }).unwrap();
         assert!(has_field(&sticky));
         assert!(sticky.body::<Notification>().unwrap().ongoing);
+    }
+
+    #[test]
+    fn notification_sound_is_opt_in_on_the_wire() {
+        let silent = Envelope::new(types::NOTIFY_POSTED, &notification()).unwrap();
+        let Some(ciborium::Value::Map(fields)) = silent.body_value().unwrap() else {
+            panic!("expected a notification map");
+        };
+        assert!(fields.iter().all(|(key, _)| key.as_text() != Some("sounded")));
+        assert!(!silent.body::<Notification>().unwrap().sounded);
+
+        let sounded = Notification { sounded: true, ..notification() };
+        let payload = Envelope::new(types::NOTIFY_POSTED, &sounded).unwrap();
+        assert_eq!(payload.body::<Notification>().unwrap(), sounded);
     }
 
     #[test]

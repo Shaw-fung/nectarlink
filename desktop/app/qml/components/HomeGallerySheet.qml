@@ -37,6 +37,10 @@ Sheet {
         case "chat": return Icons.messages
         case "timeline": return Icons.history
         case "localSend": return Icons.send
+        case "call": return Icons.call
+        case "webcam": return Icons.video
+        case "sendQueue": return Icons.send
+        case "transfers": return Icons.download
         }
         return Icons.deck
     }
@@ -101,7 +105,8 @@ Sheet {
 
                 Rectangle {
                     id: offIcon
-                    x: 12
+                    anchors.left: parent.left
+                    anchors.leftMargin: 12
                     y: 12
                     width: 40; height: 40
                     radius: Theme.graphite ? Theme.radiusSm : Theme.radiusMd

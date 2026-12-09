@@ -50,6 +50,7 @@ mod logging;
 mod mark;
 mod media;
 mod media_file;
+mod media_interruptions;
 // The media icon's logic. macOS has no media icon, but its tray clicks
 // (#1100) use the click and player-app choices.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -72,6 +73,8 @@ mod pc_mirror;
 mod pc_mute;
 mod pc_notifications;
 mod pc_storage;
+#[cfg(any(windows, target_os = "linux"))]
+mod pen_player;
 mod phone_files;
 mod phone_install;
 mod phone_mic;
@@ -95,12 +98,14 @@ mod remote;
 mod report_requests;
 mod ring_sound;
 mod search;
+mod section_status;
 mod send_to;
 mod settings;
 mod setup;
 mod startup;
 mod state;
 mod storage;
+mod switch_worker;
 mod transfers;
 // The macOS menu bar item doesn't use it (yet).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -282,6 +287,10 @@ impl Platform for DesktopPlatform {
     }
     fn mirror_input(&self, peer: &nectarlink_core::DeviceId, session: u32, input: MirrorInput) {
         pc_mirror::handle_input(peer, session, input);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    fn mirror_pen(&self, peer: &nectarlink_core::DeviceId, samples: &[nectarlink_core::PenSample]) {
+        pc_mirror::handle_pen(peer, samples);
     }
     fn mirror_sink(
         &self,
@@ -1094,6 +1103,7 @@ fn main() -> ExitCode {
     // Paused pop-ups stay paused after a restart, if the user chose that (#442).
     notifications::set_paused(settings.keep_popups_paused && settings.popups_paused);
     notifications::set_sync_dnd(settings.sync_dnd);
+    media_interruptions::set_notification_media(&settings.notification_media);
     notifications::set_hold_when_locked(settings.hold_when_locked);
     notifications::start_lock_watch();
     calls::set_call_media(&settings.call_media, settings.call_media_skip_quiet);
@@ -1308,6 +1318,7 @@ fn main() -> ExitCode {
     quit.at(Step::PcSound);
     pc_audio_stream::set_enabled(false);
     pc_mute::close();
+    media_interruptions::close();
     call_volume::close();
     quit.at(Step::PcMirror);
     pc_mirror::stop_all();

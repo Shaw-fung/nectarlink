@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package app.nectarlink.android.clipboard
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -26,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -271,12 +273,27 @@ class SendActivity : ComponentActivity() {
     }
 
     /**
-     * Starts the transfer and closes. A connected PC's progress and the
-     * confirmation show as notifications; an offline one queues, and says so.
+     * Starts the transfer and closes once every URI has been opened: finishing
+     * earlier lets Android revoke this screen's temporary read URI grants
+     * before [OutgoingFiles.open] finishes opening every item in a multi-file
+     * share. A connected PC's progress and the confirmation show as
+     * notifications; an offline one queues, and says so.
      */
     private fun sendFilesTo(pc: Device, uris: List<Uri>, handoff: Boolean) {
-        (application as NectarlinkApplication).core.sendFiles(pc.id, uris, handoff)
-        if (pc.online) closeActivity() else finishWith(getString(R.string.send_queue_offline_toast, pc.name))
+        val core = (application as NectarlinkApplication).core
+        val offlineNotice = if (pc.online) null else getString(R.string.send_queue_offline_toast, pc.name)
+        val close = {
+            if (!isFinishing && !isDestroyed) {
+                if (offlineNotice == null) closeActivity() else finishWith(offlineNotice)
+            }
+        }
+        // A provider that never answers mustn't leave this see-through screen
+        // over the app, taking its touches: past the wait it closes anyway.
+        scope.launch {
+            delay(OPEN_WAIT_MS)
+            close()
+        }
+        core.sendFiles(pc.id, uris, handoff) { runOnUiThread(close) }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -357,6 +374,13 @@ class SendActivity : ComponentActivity() {
     }
 
     companion object {
+        /**
+         * The longest [sendFilesTo] keeps the screen while shared files open.
+         * A gallery opens in milliseconds; a cloud file that has to download
+         * first can take longer, and past this its grant may go with the screen.
+         */
+        private const val OPEN_WAIT_MS = 10_000L
+
         /** The most of a shared text or link the confirmation shows. */
         private const val PREVIEW_CHARS = 300
 
@@ -465,6 +489,38 @@ class SendActivity : ComponentActivity() {
                 PhoneClipboard.Read.Private -> done(context.getString(R.string.clip_private))
                 PhoneClipboard.Read.Empty -> done(context.getString(R.string.clip_empty))
             }
+        }
+
+        /**
+         * What was dropped onto the app (#1237) as a share to this screen, so it
+         * takes the share sheet's path: the same PC choice, the same question
+         * before text or a link goes, and the same checks on the files. Files
+         * carry their read grant from the drop; [pcId] sends to that device.
+         */
+        internal fun dropIntent(context: Context, plan: ShareDrops.Plan<Uri>, pcId: String?): Intent {
+            val intent = Intent(context, SendActivity::class.java)
+            when (plan) {
+                is ShareDrops.Plan.Files -> {
+                    val uris = plan.uris
+                    if (uris.size == 1) {
+                        intent.setAction(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
+                    } else {
+                        intent.setAction(Intent.ACTION_SEND_MULTIPLE)
+                            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                    }
+                    intent.type = "*/*"
+                    intent.clipData = ClipData.newRawUri(null, uris[0]).apply {
+                        uris.drop(1).forEach { addItem(ClipData.Item(it)) }
+                    }
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                is ShareDrops.Plan.Text -> {
+                    intent.setAction(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, plan.text)
+                    plan.html?.let { intent.putExtra(Intent.EXTRA_HTML_TEXT, it) }
+                }
+            }
+            if (!pcId.isNullOrEmpty()) intent.putExtra(EXTRA_PC_ID, pcId)
+            return intent
         }
 
         fun sendClipboardIntent(context: Context, pcId: String? = null): Intent =

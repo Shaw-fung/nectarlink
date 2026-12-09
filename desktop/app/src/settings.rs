@@ -550,9 +550,16 @@ impl CallMedia {
 
     /// The saved value, or Pause (what calls did before #1090) for anything else.
     pub fn parse(value: &str) -> Self {
-        let value = value.trim();
-        Self::ALL.iter().copied().find(|m| m.key().eq_ignore_ascii_case(value)).unwrap_or(Self::Pause)
+        Self::parse_or(value, Self::Pause)
     }
+
+    pub fn parse_or(value: &str, fallback: Self) -> Self {
+        Self::ALL.iter().copied().find(|m| m.key().eq_ignore_ascii_case(value.trim())).unwrap_or(fallback)
+    }
+}
+
+pub fn normalize_notification_media(value: &str) -> String {
+    CallMedia::parse_or(value, CallMedia::Nothing).key().to_owned()
 }
 
 pub fn normalize_call_media(value: &str) -> String {
@@ -587,6 +594,46 @@ pub fn set_tray_wheel(action: &str) {
 pub fn set_tray_hover(action: &str) {
     let on = store_tray_hover(action) == TrayHoverAction::Flyout;
     crate::platform::tray::set_hover_flyout(on);
+}
+
+/// What resting the pointer on the media tray icon does (#1241): the main
+/// icon's choices, with Now playing by default, as it did before it had a
+/// setting (#1067). Kept apart from the main icon's, which is off by default.
+static MEDIA_TRAY_HOVER: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(TrayHoverAction::Flyout as u8);
+
+fn parse_media_tray_hover(value: &str) -> TrayHoverAction {
+    let value = value.trim();
+    TrayHoverAction::ALL
+        .iter()
+        .copied()
+        .find(|a| a.key().eq_ignore_ascii_case(value))
+        .unwrap_or(TrayHoverAction::Flyout)
+}
+
+fn default_media_tray_hover() -> String {
+    TrayHoverAction::Flyout.key().to_owned()
+}
+
+pub fn normalize_media_tray_hover(value: &str) -> String {
+    parse_media_tray_hover(value).key().to_owned()
+}
+
+/// What resting the pointer on the media tray icon does now.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub fn media_tray_hover() -> TrayHoverAction {
+    let raw = MEDIA_TRAY_HOVER.load(std::sync::atomic::Ordering::Relaxed);
+    TrayHoverAction::ALL.get(usize::from(raw)).copied().unwrap_or(TrayHoverAction::Flyout)
+}
+
+/// Sets what resting the pointer on the media tray icon does; the icon
+/// follows at once.
+pub fn set_media_tray_hover(action: &str) {
+    let action = parse_media_tray_hover(action);
+    let was = MEDIA_TRAY_HOVER.swap(action as u8, std::sync::atomic::Ordering::Relaxed);
+    if was != action as u8 {
+        crate::bridge::app::media_tray_settings_changed();
+    }
 }
 
 /// The media tray icon (#911) is on, and it stays when nothing plays.
@@ -1484,6 +1531,10 @@ pub struct Settings {
     /// The media tray icon stays when nothing plays, instead of going away.
     #[serde(alias = "media_tray_keep")]
     pub media_tray_keep: bool,
+    /// What resting the pointer on the media tray icon does (#1241, Windows):
+    /// "flyout" (default, as before the setting) or "off".
+    #[serde(default = "default_media_tray_hover", alias = "media_tray_hover")]
+    pub media_tray_hover: String,
     /// What left-clicking the media tray icon does (#1100): a [`TrayClickAction`]
     /// key, "play_pause" by default.
     #[serde(default = "default_media_tray_left_click", alias = "media_tray_left_click")]
@@ -1595,6 +1646,8 @@ pub struct Settings {
     /// Quiet phone notification pop-ups on the PC while the phone is in Do Not Disturb.
     #[serde(alias = "sync_dnd")]
     pub sync_dnd: bool,
+    /// What PC media does briefly when a phone notification sounds (#1090).
+    pub notification_media: String,
     /// Wherever this PC types on the phone (mirroring and app windows, Type on
     /// phone, the phone beside it), Enter sends and Shift+Enter or Ctrl+Enter
     /// makes a new line.
@@ -1748,6 +1801,8 @@ pub struct Settings {
     /// Days to keep timeline entries before auto-purging (`0` = keep up to max entries).
     #[serde(alias = "timeline_retention_days")]
     pub timeline_retention_days: u32,
+    /// Days to keep chat notes before auto-purging (`0` disables this age limit).
+    pub chat_retention_days: u32,
     /// Global hotkey to trigger "Take photo with phone" (e.g. `"Ctrl+Alt+C"`, or `""` to disable).
     #[serde(alias = "continuity_photo_hotkey")]
     pub continuity_photo_hotkey: String,
@@ -2046,6 +2101,7 @@ impl Default for Settings {
             tray_hover: default_tray_hover(),
             media_tray: false,
             media_tray_keep: false,
+            media_tray_hover: default_media_tray_hover(),
             media_tray_left_click: default_media_tray_left_click(),
             media_tray_double_click: default_media_tray_double_click(),
             media_tray_middle_click: default_media_tray_middle_click(),
@@ -2078,6 +2134,7 @@ impl Default for Settings {
             media_player_order: "auto".into(),
             media_player_custom_order: Vec::new(),
             sync_dnd: false,
+            notification_media: CallMedia::Nothing.key().to_owned(),
             enter_sends: false,
             right_click_long_press: false,
             hide_mirror_toolbar: false,
@@ -2124,6 +2181,7 @@ impl Default for Settings {
             phone_mic_gain: crate::phone_mic::DEFAULT_GAIN,
             call_mic: None,
             timeline_retention_days: 90,
+            chat_retention_days: 0,
             continuity_photo_hotkey: "Ctrl+Alt+C".into(),
             continuity_scan_hotkey: "Ctrl+Alt+D".into(),
             command_palette_hotkey: "Ctrl+Alt+Space".into(),
@@ -2246,9 +2304,11 @@ impl Settings {
             self.call_media = legacy.key().to_owned();
         }
         self.call_media = normalize_call_media(&self.call_media);
+        self.notification_media = normalize_notification_media(&self.notification_media);
         self.pause_media_on_call = CallMedia::parse(&self.call_media) == CallMedia::Pause;
         self.tray_wheel = normalize_tray_wheel(&self.tray_wheel);
         self.tray_hover = normalize_tray_hover(&self.tray_hover);
+        self.media_tray_hover = normalize_media_tray_hover(&self.media_tray_hover);
         self.webcam_camera = normalize_webcam_camera(&self.webcam_camera);
         self.media_view = normalize_media_view(&self.media_view);
         self.media_layout = normalize_media_layout(&self.media_layout);
@@ -2295,6 +2355,7 @@ impl Settings {
         set_media_tray_middle_double_click(&self.media_tray_middle_double_click);
         set_tray_wheel(&self.tray_wheel);
         set_tray_hover(&self.tray_hover);
+        set_media_tray_hover(&self.media_tray_hover);
         set_media_tray(self.media_tray, self.media_tray_keep);
         set_clipboard_auto_copy_received_files(self.clipboard_auto_copy_received_files);
         set_open_shared_files(self.open_shared_files);
@@ -2673,6 +2734,7 @@ mod tests {
             tray_hover: "flyout".into(),
             media_tray: true,
             media_tray_keep: true,
+            media_tray_hover: "off".into(),
             media_tray_left_click: "player_app".into(),
             media_tray_double_click: "flyout".into(),
             media_tray_middle_click: "previous".into(),
@@ -2705,6 +2767,7 @@ mod tests {
             media_player_order: "custom".into(),
             media_player_custom_order: vec!["Spotify.exe".into(), "AIMP".into()],
             sync_dnd: true,
+            notification_media: "pause".into(),
             enter_sends: true,
             right_click_long_press: true,
             hide_mirror_toolbar: true,
@@ -2762,6 +2825,7 @@ mod tests {
             phone_mic_gain: 250,
             call_mic: Some("{0.0.1.00000000}.{headset}".into()),
             timeline_retention_days: 30,
+            chat_retention_days: 7,
             continuity_photo_hotkey: "Ctrl+Alt+P".into(),
             continuity_scan_hotkey: "Ctrl+Alt+S".into(),
             command_palette_hotkey: "Ctrl+Shift+Space".into(),
@@ -3697,6 +3761,36 @@ mod tests {
     }
 
     #[test]
+    fn the_media_tray_hover_keeps_now_playing_and_is_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file from before #1241: the media icon opened Now playing on hover.
+        fs::write(dir.path().join(FILE_NAME), r#"{ "mediaTray": true, "trayHover": "off" }"#).unwrap();
+        let old = Settings::load(dir.path());
+        assert_eq!(old.media_tray_hover, "flyout");
+        assert_eq!(old.tray_hover, "off", "the main icon's hover stays off");
+        assert_eq!(Settings::default().media_tray_hover, "flyout");
+        assert_eq!(Settings::default().tray_hover, "off");
+
+        // Anything unknown is Now playing, as before the setting.
+        fs::write(dir.path().join(FILE_NAME), r#"{ "mediaTrayHover": "bogus" }"#).unwrap();
+        assert_eq!(Settings::load(dir.path()).media_tray_hover, "flyout");
+        assert_eq!(normalize_media_tray_hover(""), "flyout");
+        assert_eq!(normalize_media_tray_hover(" OFF "), "off");
+        assert_eq!(parse_media_tray_hover("off"), TrayHoverAction::Off);
+        assert_eq!(parse_media_tray_hover("flyout"), TrayHoverAction::Flyout);
+
+        // Off round-trips, apart from the main icon's.
+        let custom =
+            Settings { media_tray_hover: "off".into(), tray_hover: "flyout".into(), ..Settings::default() };
+        custom.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains("\"mediaTrayHover\": \"off\""), "{text}");
+        let reloaded = Settings::load(dir.path());
+        assert_eq!(reloaded.media_tray_hover, "off");
+        assert_eq!(reloaded.tray_hover, "flyout");
+    }
+
+    #[test]
     fn the_media_tray_clicks_keep_what_they_did_and_add_previous() {
         let dir = tempfile::tempdir().unwrap();
         // A file from before #1100: play or pause, next, and now previous on a middle double-click.
@@ -3745,6 +3839,22 @@ mod tests {
         assert_eq!(reloaded.media_tray_double_click, "flyout");
         assert_eq!(reloaded.media_tray_middle_click, "next");
         assert_eq!(reloaded.media_tray_middle_double_click, "none");
+    }
+
+    #[test]
+    fn notification_media_defaults_to_nothing_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::default().notification_media, "nothing", "left alone unless chosen (#1090)");
+        fs::write(dir.path().join(FILE_NAME), r#"{ "theme": "bloom" }"#).unwrap();
+        assert_eq!(Settings::load(dir.path()).notification_media, "nothing", "files from before the setting");
+        fs::write(dir.path().join(FILE_NAME), r#"{ "notificationMedia": "bogus" }"#).unwrap();
+        assert_eq!(Settings::load(dir.path()).notification_media, "nothing", "a value from a newer build");
+        fs::write(dir.path().join(FILE_NAME), r#"{ "notificationMedia": "LOWER" }"#).unwrap();
+        assert_eq!(Settings::load(dir.path()).notification_media, "lower");
+
+        let pause = Settings { notification_media: "pause".into(), ..Settings::default() };
+        pause.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).notification_media, "pause");
     }
 
     #[test]

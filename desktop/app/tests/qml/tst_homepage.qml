@@ -26,8 +26,9 @@ Item {
 
         // Every card a phone's Home has, by the ID its saved layout uses.
         readonly property var cardIds: [
-            "chat", "device", "localSend", "notifications", "nowPlaying",
-            "phoneControls", "quickActions", "timeline", "typeOnPhone"
+            "call", "chat", "device", "localSend", "notifications", "nowPlaying",
+            "phoneControls", "quickActions", "sendQueue", "timeline", "transfers",
+            "typeOnPhone", "webcam"
         ]
 
         function addPhone() {
@@ -124,6 +125,45 @@ Item {
             verify(page.arrange.playerInDevice)
         }
 
+        function test_the_live_cards_wait_out_of_sight_and_show_to_be_placed() {
+            addPhone()
+            // The stub's default as Rust loads it: the live cards at the top.
+            const live = ["call", "webcam", "sendQueue", "transfers"]
+            const layout = JSON.parse(JSON.stringify(Preferences.homeCatalogData.default))
+            layout.cards = live.map((id) => ({ id: id, lane: 0, size: "m", wide: true, "new": true, x: 0, w: 12 }))
+                .concat(layout.cards)
+            Preferences.homePut("phone-1", layout)
+            Preferences.homeChanged()
+            const page = make()
+            tryCompare(page, "currentDeviceId", "phone-1")
+            compare(shownCards(page), ["chat", "device", "notifications", "quickActions", "typeOnPhone"],
+                    "nothing going on: none of them show")
+            const all = frames(page, {})
+            compare(all["device"].y, 0)
+
+            TransferList.append({
+                transferId: "t1", deviceName: "Pixel 9", incoming: false, recording: false, title: "photo.jpg",
+                total: 100, done: 50, progress: 0.5, rate: 10, status: "running", reason: "", savedPath: ""
+            })
+            TransferList.active = 1
+            tryVerify(() => all["transfers"].visible)
+            compare(all["transfers"].y, 0, "at the top, as before")
+            compare(all["transfers"].width, all["transfers"].parent.width, "across every column")
+            tryVerify(() => all["device"].y > all["transfers"].height)
+            verify(shownTexts(all["transfers"], []).indexOf("photo.jpg") >= 0)
+
+            page.startCustomize()
+            tryVerify(() => all["call"].visible && all["webcam"].visible && all["sendQueue"].visible)
+            verify(all["call"].resting)
+            verify(!all["transfers"].resting)
+            verify(shownTexts(all["sendQueue"], []).indexOf("Shows while something waits to send") >= 0)
+            verify(shownTexts(all["call"], []).indexOf("Shows during a call") >= 0)
+            page.arrange.finishEditing()
+            tryVerify(() => !all["call"].visible)
+            TransferList.clear()
+            TransferList.active = 0
+        }
+
         function test_the_phone_card_shows_its_name() {
             addPhone()
             const page = make()
@@ -139,6 +179,33 @@ Item {
             const texts = shownTexts(page, [])
             verify(texts.indexOf("No phone paired yet") >= 0)
             compare(page.currentDeviceId, "")
+        }
+
+        // The Try Hive card's sample comb keeps its own time and holds still
+        // a while after the card shows, so an idle Home stops redrawing.
+        function test_the_try_hive_sample_rests_on_an_idle_home() {
+            Preferences.hiveInviteDismissed = false
+            AppController.reduceMotion = false
+            try {
+                const page = make()
+                const comb = findChild(page, "hiveSampleComb")
+                const awake = findChild(page, "hiveSampleAwake")
+                verify(comb !== null && awake !== null)
+                tryVerify(() => comb.visible, 2000, "the invitation shows")
+                verify(comb.ownClock, "its own clock, not the app's")
+                verify(comb.animate)
+                verify(awake.running, "it plays when the card shows")
+                awake.interval = 50
+                awake.restart()
+                tryCompare(awake, "running", false)
+                verify(comb.paused, "then holds its frame")
+                const held = comb.time
+                wait(150)
+                compare(comb.time, held, "and nothing redraws it")
+            } finally {
+                AppController.reduceMotion = true
+                Preferences.hiveInviteDismissed = true
+            }
         }
     }
 }

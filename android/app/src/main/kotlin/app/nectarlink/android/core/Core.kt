@@ -17,6 +17,7 @@ import app.nectarlink.android.media.PhoneMedia
 import app.nectarlink.android.files.OutgoingFiles
 import app.nectarlink.android.files.ReceivedFiles
 import app.nectarlink.android.files.TransferNotifications
+import app.nectarlink.android.files.TransferPower
 import app.nectarlink.android.R
 import app.nectarlink.android.notifications.NotificationListener
 import app.nectarlink.android.notifications.PcNotificationPoster
@@ -859,6 +860,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 lastReportedBattery = null
                 pairingMulticast?.runCatching { if (isHeld) release() }
                 localsendMulticast?.runCatching { if (isHeld) release() }
+                TransferPower.releaseAll(context)
                 wakeTimers.values.forEach { it.cancel() }
                 wakeTimers.clear()
 
@@ -922,9 +924,12 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
     }
 
     /**
-     * Re-checks notification access and background restrictions (the user
-     * may have changed them in Settings) and asks Android to reconnect the listener if it's allowed
-     * but not running. Coalesces rapid concurrent calls into at most one follow-up pass.
+     * Re-reads every access the app's screens show (notification access, background
+     * restrictions, SMS, calls, contacts, photos, storage, showing over other apps, Assist,
+     * Elevated): the user may have changed any of them in Android's own settings. The one
+     * refresh path, called whenever the app resumes, Settings shows, or a prompt answers.
+     * Asks Android to reconnect the listener if it's allowed but not running. Coalesces rapid
+     * concurrent calls into at most one follow-up pass.
      */
     fun refreshNotificationAccess() {
         refreshAccessPending.set(true)
@@ -946,6 +951,16 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                     val callAccess = PhoneCalls.hasAll(context)
                     val contactsAccess = PhoneContacts.canRead(context)
                     val smsAccess = PhoneSms.hasAll(context)
+                    val overlayAccess = android.provider.Settings.canDrawOverlays(context)
+                    app.nectarlink.android.notifications.PermissionAsks.settleAsked(
+                        context,
+                        buildSet {
+                            if (smsAccess) add("sms")
+                            if (callAccess) add("phone")
+                            if (contactsAccess) add("contacts")
+                            if (photoAccess) add("photos")
+                        },
+                    )
                     val inputEnabled = InputService.enabled(context)
                     val elevated = Elevated.helperRunning
                     val romServiceAvailable = Elevated.romServiceActive
@@ -981,6 +996,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                             callAccess = callAccess,
                             contactsAccess = contactsAccess,
                             smsAccess = smsAccess,
+                            overlayAccess = overlayAccess,
                             inputAccess = inputAccess,
                             assistBlocked = assistBlocked,
                             harmonyNext = HarmonyOs.isNext,
@@ -1301,13 +1317,18 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
                 }
                 refreshSendQueue()
             }
-            is Event.PermissionAsked ->
+            is Event.PermissionAsked -> {
+                // Remembered even with notifications off: Settings lists it as needing the user.
+                app.nectarlink.android.notifications.PermissionAsks.noteAsked(context, event.id, event.what)
                 app.nectarlink.android.notifications.PermissionAsks.show(
                     context,
                     event.id,
                     _state.value.nameOf(event.id).orEmpty(),
                     event.what,
                 )
+                // Maybe allowed already, from Android's own settings: settled on this pass.
+                refreshNotificationAccess()
+            }
             is Event.DiagLogAsked ->
                 app.nectarlink.android.diag.LogRequests.show(context, event.id, _state.value.nameOf(event.id).orEmpty())
             is Event.ReportLogArrived -> _reportLogs.tryEmit(event.id)
@@ -1341,6 +1362,7 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
     private fun onTransfer(transfer: Transfer) {
         val pc = _state.value.nameOf(transfer.deviceId).orEmpty()
         val pcOnline = _state.value.device(transfer.deviceId)?.online == true
+        TransferPower.update(context, transfer, _state.value.device(transfer.deviceId)?.link)
         recordings.onTransferEvent(transfer, pcOnline)
         TransferNotifications.update(context, transfer, pc)
         val done = transfer.status as? TransferStatus.Done ?: return
@@ -1865,15 +1887,23 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
 
     /**
      * Sends picked or shared files to a PC; problems arrive as messages.
+     *
+     * [onOpened] runs once every URI has been opened (or rejected), before
+     * the transfer starts, so a short-lived caller can hold its temporary
+     * read URI grants until the file descriptors are detached.
      */
-    fun sendFiles(pcId: String, uris: List<Uri>, handoff: Boolean = false) {
+    fun sendFiles(
+        pcId: String,
+        uris: List<Uri>,
+        handoff: Boolean = false,
+        onOpened: (() -> Unit)? = null,
+    ) {
         scope.launch(Dispatchers.IO) {
-            val files = try {
-                OutgoingFiles.open(context, uris)
-            } catch (_: OutgoingFiles.TooManyFiles) {
-                _messages.tryEmit(context.getString(R.string.transfer_too_many))
-                return@launch
-            }
+            val files = OutgoingFiles.openAndNotify(
+                open = { OutgoingFiles.open(context, uris) },
+                onTooMany = { _messages.tryEmit(context.getString(R.string.transfer_too_many)) },
+                onOpened = onOpened,
+            ) ?: return@launch
             send(pcId, files, handoff)
         }
     }
@@ -3762,6 +3792,28 @@ class Core(context: Context, private val scope: CoroutineScope) : EventListener 
             runCatching { node.sendPcMirrorInput(id, input) }
                 .onFailure { android.util.Log.w("Nectarlink", "screen input not sent", it) }
         }
+    }
+
+    @Volatile private var penFailureLogged = false
+
+    /**
+     * Sends stylus [samples] to a PC that offers `mirror.pen`, at once on the
+     * calling thread: it only hands a datagram to the connection, so it never
+     * waits, and skipping the remote-op queue keeps the pen's latency low. A
+     * failure (PC gone, pen refused) is logged once; the PC lifts the pen when
+     * it stops hearing from it.
+     */
+    fun sendPcMirrorPen(id: String, samples: List<app.nectarlink.core.PenSample>) {
+        if (samples.isEmpty()) return
+        val node = node ?: return
+        runCatching { node.sendPcMirrorPen(id, samples) }
+            .onSuccess { penFailureLogged = false }
+            .onFailure {
+                if (!penFailureLogged) {
+                    penFailureLogged = true
+                    android.util.Log.w("Nectarlink", "pen input not sent", it)
+                }
+            }
     }
 
     private fun remoteCommand(onStatus: ((RemoteAccess) -> Unit)?, block: suspend (NectarlinkNode) -> Unit) {

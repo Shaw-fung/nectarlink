@@ -120,6 +120,7 @@ static const char *const nectarlink_rust_strings[] = {
     QT_TRANSLATE_NOOP("Calls", "Windows keeps NectarLink off the microphone. Turn on Settings › Privacy & security › Microphone › Let desktop apps access your microphone, then try again."), // desktop/app/src/call_audio.rs
     QT_TRANSLATE_NOOP("Calls", "macOS keeps NectarLink off the microphone. Turn on System Settings › Privacy & Security › Microphone › NectarLink, then try again."), // desktop/app/src/call_audio.rs
     QT_TRANSLATE_NOOP("Chat", "A note can have up to 8192 characters."), // desktop/app/src/chat.rs
+    QT_TRANSLATE_NOOP("Chat", "Couldn't clear chat."), // desktop/app/src/bridge/chat.rs
     QT_TRANSLATE_NOOP("Chat", "New note"), // desktop/app/src/chat.rs
     QT_TRANSLATE_NOOP("Chat", "Saved %1."), // desktop/app/src/bridge/chat.rs
     QT_TRANSLATE_NOOP("Chat", "That file was moved or deleted."), // desktop/app/src/bridge/chat.rs
@@ -842,6 +843,7 @@ static const char *const nectarlink_rust_strings[] = {
     QT_TRANSLATE_NOOP("PlayOnPhone", "Tap the notification on %1 to watch."), // desktop/app/src/play_on_phone.rs
     QT_TRANSLATE_NOOP("PlayOnPhone", "Update NectarLink on %1 to play on it."), // desktop/app/src/play_on_phone.rs
     QT_TRANSLATE_NOOP("Prefs", "Connected to OBS."), // desktop/app/src/bridge/prefs.rs
+    QT_TRANSLATE_NOOP("Prefs", "Couldn't change this. Your system didn't allow it."), // desktop/app/src/bridge/prefs.rs
     QT_TRANSLATE_NOOP("Prefs", "Files can't be saved in that folder. Choose another one."), // desktop/app/src/bridge/prefs.rs
     QT_TRANSLATE_NOOP("Prefs", "That isn't a folder on this PC. Choose a folder on one of its drives."), // desktop/app/src/bridge/prefs.rs
     QT_TRANSLATE_NOOP("Recordings", "%1 markers"), // desktop/app/src/recordings.rs

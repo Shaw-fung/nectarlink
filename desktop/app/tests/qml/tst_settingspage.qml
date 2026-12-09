@@ -6,7 +6,10 @@ import app.nectarlink
 // Settings as it is before its sections move to their own files: it loads
 // with the stubs, every section is built with its title, the sidebar and
 // One page show those titles, search finds a row in every section, and
-// links reach their rows through findRow and openTarget.
+// links reach their rows through findRow and openTarget. Opening it builds
+// only the section on screen and builds the rest after its first frame;
+// search and links build what they need at once, and sheets are built the
+// first time they open.
 Item {
     id: root
     width: 1100
@@ -58,6 +61,23 @@ Item {
             return rows
         }
 
+        // Every section built: the ones off screen build after the first frame.
+        function waitForSections(page) {
+            tryVerify(() => page.categories.every((c) => page.sectionItem(c.id).loaded),
+                      5000, "every section builds in the background")
+        }
+
+        // The sheets and file dialogs, built when first used (OnDemand).
+        function onDemandParts(page) {
+            const parts = []
+            for (let i = 0; i < page.children.length; i++) {
+                const child = page.children[i]
+                if (child.part !== undefined && typeof child.load === "function")
+                    parts.push(child)
+            }
+            return parts
+        }
+
         function shownTexts(item, into) {
             if (!item || !item.visible)
                 return into
@@ -82,6 +102,8 @@ Item {
             DeviceList.clear()
             DeviceList.revision += 1
             Preferences.settingsLayout = "sidebar"
+            Preferences.chatRetentionDays = 0
+            Preferences.chatNotesToDelete = 0
         }
 
         function test_loads_without_script_errors() {
@@ -91,7 +113,7 @@ Item {
             failOnWarning(/Unable to assign \[undefined\]/)
             addPhone()
             const page = make()
-            wait(200)
+            waitForSections(page)
             compare(page.currentSection, "devices")
         }
 
@@ -150,6 +172,7 @@ Item {
         function test_search_finds_a_row_in_every_section() {
             addPhone()
             const page = make()
+            waitForSections(page)
             // Device cards (Permissions, each feature's switches) follow the device list.
             tryVerify(() => rowsOf(page, "permissions").length > 0)
             for (let i = 0; i < sectionIds.length; i++) {
@@ -218,6 +241,220 @@ Item {
             }
             compare(page.findRow("general", "no-such-row"), null)
             compare(page.findRow("help", "island"), null, "a row is looked for in its own section")
+        }
+
+        function test_opening_builds_only_the_section_on_screen() {
+            const page = make()
+            // In the frame it opens: the shown section, and nothing else.
+            verify(page.sectionItem("devices").loaded)
+            for (let i = 1; i < sectionIds.length; i++)
+                verify(!page.sectionItem(sectionIds[i]).loaded, sectionIds[i] + " waits for the first frame")
+            waitForSections(page)
+            // Picking a section shows rows that are there already.
+            page.showSection("help")
+            verify(page.sectionItem("help").bodyItem.visible)
+        }
+
+        function test_one_page_builds_only_the_open_sections() {
+            Preferences.settingsLayout = "one_page"
+            const page = make()
+            for (let i = 0; i < sectionIds.length; i++) {
+                const id = sectionIds[i]
+                compare(page.sectionItem(id).loaded, page.sectionShown(id), id)
+            }
+            waitForSections(page)
+        }
+
+        function test_showing_a_section_builds_it_at_once() {
+            const page = make()
+            verify(!page.sectionItem("storage").loaded)
+            page.showSection("storage")
+            verify(page.sectionItem("storage").loaded, "built in the same frame, not in the background")
+            verify(rowsOf(page, "storage").length > 0)
+        }
+
+        function test_search_builds_every_section_at_once() {
+            const page = make()
+            verify(!page.sectionItem("general").loaded)
+            page.searchQuery = "nectar island"
+            verify(page.searchResults.some((r) => r.section === "general" && r.title === "Nectar Island"),
+                   "found before the background build reached it")
+            for (let i = 0; i < sectionIds.length; i++)
+                verify(page.sectionItem(sectionIds[i]).loaded, sectionIds[i])
+        }
+
+        function test_a_link_builds_its_section_at_once() {
+            const page = make()
+            verify(!page.sectionItem("clipboard").loaded)
+            const row = page.findRow("clipboard", "passwords")
+            verify(row !== null)
+            compare(row.title, "Sync copied passwords")
+            // Quit NectarLink, at the foot of General.
+            verify(!page.sectionItem("general").loaded)
+            const quit = page.quitRow()
+            verify(quit !== null)
+            compare(quit.objectName, "quitFooter")
+            verify(page.findSettings("quit").some((r) => r.section === "general" && r.item === quit))
+        }
+
+        function test_sheets_and_file_dialogs_build_when_first_used() {
+            failOnWarning(/ReferenceError/)
+            failOnWarning(/TypeError/)
+            addPhone()
+            const page = make()
+            const parts = onDemandParts(page)
+            // 13 sheets, 4 folder pickers and the ring sound's file picker.
+            compare(parts.length, 18)
+            for (let i = 0; i < parts.length; i++)
+                compare(parts[i].item, null, "nothing built when Settings opens")
+            for (let i = 0; i < parts.length; i++) {
+                const part = parts[i].load()
+                verify(part !== null, "builds when asked")
+                compare(parts[i].load(), part, "and stays built")
+            }
+        }
+
+        // A click on the chip, or on the switch in it, flipping it once is
+        // tst_toggle's chip test: the same switch in the same kind of chip.
+        function test_an_island_trigger_chip_is_one_target() {
+            Preferences.nectarIsland = true
+            Preferences.nectarIslandCalls = true
+            const page = make()
+            waitForSections(page)
+            const chip = findChild(page, "triggerChip:calls")
+            const inner = findChild(page, "triggerSwitch:calls")
+            verify(chip && inner)
+            verify(!inner.interactive, "the switch in it only shows it")
+            verify(!inner.activeFocusOnTab)
+            verify(inner.compact, "drawn small, not scaled")
+            compare(inner.scale, 1)
+            compare(chip.Accessible.role, Accessible.CheckBox)
+            compare(chip.Accessible.checked, true)
+            // From the keyboard, on the chip.
+            chip.forceActiveFocus(Qt.TabFocusReason)
+            verify(chip.activeFocus)
+            keyClick(Qt.Key_Space)
+            compare(Preferences.nectarIslandCalls, false)
+            compare(chip.Accessible.checked, false)
+            verify(!inner.shownOn)
+            // And a screen reader's toggle.
+            chip.Accessible.toggleAction()
+            compare(Preferences.nectarIslandCalls, true)
+            verify(inner.shownOn)
+        }
+
+        function test_turning_a_folder_sync_rule_on_keeps_its_row() {
+            Preferences.folderSyncRulesJson = JSON.stringify([
+                { id: "sync-1", phoneFolder: "DCIM", pcFolder: "C:/Photos", mode: "one_way_phone_to_pc", enabled: false },
+                { id: "sync-2", phoneFolder: "Music", pcFolder: "C:/Music", mode: "two_way", enabled: true }
+            ])
+            const page = make()
+            waitForSections(page)
+            const first = findChild(page, "syncRuleToggle:sync-1")
+            const second = findChild(page, "syncRuleToggle:sync-2")
+            verify(first && second)
+            verify(!first.checked)
+            Preferences.setFolderSyncRuleEnabled("sync-1", true)
+            compare(findChild(page, "syncRuleToggle:sync-1"), first, "the same switch, not a new one")
+            compare(findChild(page, "syncRuleToggle:sync-2"), second, "and its neighbour")
+            verify(first.checked)
+            Preferences.folderSyncRulesJson = "[]"
+        }
+
+        function test_turning_an_automation_rule_off_keeps_its_row() {
+            Preferences.automationRulesJson = JSON.stringify([
+                { id: "auto-1", trigger: "call_ringing", actionKind: "pause_pc_media", actionArg: "", enabled: true }
+            ])
+            const page = make()
+            waitForSections(page)
+            const rule = findChild(page, "automationRuleToggle:auto-1")
+            verify(rule)
+            Preferences.setAutomationRuleEnabled("auto-1", false)
+            compare(findChild(page, "automationRuleToggle:auto-1"), rule)
+            verify(!rule.checked)
+            Preferences.automationRulesJson = "[]"
+        }
+
+        // The first item under `item` that `match` picks, depth first.
+        function firstIn(item, match) {
+            if (!item)
+                return null
+            if (match(item))
+                return item
+            const kids = item.children || []
+            for (let i = 0; i < kids.length; i++) {
+                const found = firstIn(kids[i], match)
+                if (found)
+                    return found
+            }
+            return null
+        }
+
+        // The chat notes period picked on its row, and the sheet that asks
+        // first, if one opened.
+        function pickChatRetention(page, days) {
+            page.showSection("storage")
+            const row = findChild(page, "chatRetention")
+            verify(row, "the chat notes row is in Storage")
+            const choice = firstIn(row, (it) => it.options !== undefined && typeof it.picked === "function")
+            verify(choice)
+            choice.picked(days)
+            const asking = onDemandParts(page).filter((p) => p.item !== null && p.item.opened)
+            return asking.length > 0 ? asking[0].item : null
+        }
+
+        function test_a_shorter_chat_notes_period_asks_first_with_the_count() {
+            Preferences.chatRetentionDays = 30
+            Preferences.chatNotesToDelete = 3
+            const page = make()
+            const sheet = pickChatRetention(page, "7")
+            compare(Preferences.chatNotesAskedDays, 7)
+            verify(sheet, "it asks before deleting")
+            compare(sheet.title, "Delete 3 chat notes?")
+            verify(sheet.detail.indexOf("older than a week") >= 0)
+            compare(Preferences.chatRetentionDays, 30, "nothing changes while it asks")
+            // Cancel keeps the old period.
+            firstIn(sheet, (it) => it.text === "Cancel" && typeof it.clicked === "function").clicked()
+            verify(!sheet.opened)
+            compare(Preferences.chatRetentionDays, 30)
+            // Delete sets it.
+            compare(pickChatRetention(page, "7"), sheet)
+            firstIn(sheet, (it) => it.text === "Delete" && typeof it.clicked === "function").clicked()
+            verify(!sheet.opened)
+            compare(Preferences.chatRetentionDays, 7)
+        }
+
+        function test_turning_chat_notes_period_on_asks_with_one_note_or_an_unknown_count() {
+            Preferences.chatRetentionDays = 0
+            Preferences.chatNotesToDelete = 1
+            const page = make()
+            let sheet = pickChatRetention(page, "1")
+            verify(sheet)
+            compare(sheet.title, "Delete 1 chat note?")
+            verify(sheet.detail.indexOf("older than a day") >= 0)
+            sheet.close()
+            // The count can't be read: it still asks, without a number.
+            Preferences.chatNotesToDelete = -1
+            sheet = pickChatRetention(page, "30")
+            verify(sheet)
+            compare(sheet.title, "Delete older chat notes?")
+            verify(sheet.detail.indexOf("older than 30 days") >= 0)
+            sheet.close()
+            compare(Preferences.chatRetentionDays, 0)
+        }
+
+        function test_a_chat_notes_period_that_deletes_nothing_applies_at_once() {
+            Preferences.chatRetentionDays = 7
+            Preferences.chatNotesToDelete = 0
+            const page = make()
+            // Longer: nothing older is left, so no question.
+            compare(pickChatRetention(page, "30"), null)
+            compare(Preferences.chatRetentionDays, 30)
+            // Off deletes nothing and doesn't count.
+            Preferences.chatNotesAskedDays = -1
+            compare(pickChatRetention(page, "0"), null)
+            compare(Preferences.chatRetentionDays, 0)
+            compare(Preferences.chatNotesAskedDays, -1)
         }
 
         function test_links_open_their_section_and_row() {

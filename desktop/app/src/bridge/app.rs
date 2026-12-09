@@ -178,6 +178,9 @@ pub mod qobject {
         /// Slide-out edge Shelf state and JSON items (`""` while closed so nothing runs while hidden).
         #[qproperty(bool, shelf_open)]
         #[qproperty(QString, shelf_items)]
+        /// The Shelf opened over a full-screen app, so it doesn't take focus
+        /// (that can minimise a game) until search or an edit needs the keyboard.
+        #[qproperty(bool, shelf_no_activate, cxx_name = "shelfNoActivate")]
         /// Compact tray media flyout state.
         #[qproperty(bool, media_flyout_open, cxx_name = "mediaFlyoutOpen")]
         #[qproperty(bool, media_flyout_hover, cxx_name = "mediaFlyoutHover")]
@@ -237,10 +240,11 @@ pub mod qobject {
         /// (empty when unknown). QML divides by `Screen.devicePixelRatio`.
         #[qinvokable]
         fn work_area(self: &AppController) -> QMap_QString_QVariant;
-        /// What's under Nectar Island's pill at `(x, y, width, height)` in
-        /// physical pixels (#949): 0 nothing, 1 an app window, 2 a full-screen app.
+        /// Asks what's under Nectar Island's pill at `(x, y, width, height)` in
+        /// physical pixels (#949). The answer comes in `islandCoverFound`, worked
+        /// out off the UI thread.
         #[qinvokable]
-        fn island_cover(self: &AppController, x: i32, y: i32, width: i32, height: i32) -> i32;
+        fn look_under_island(self: &AppController, x: i32, y: i32, width: i32, height: i32);
         /// Whether the pointer is inside `(x, y, width, height)`, in physical pixels.
         #[qinvokable]
         fn pointer_inside(self: &AppController, x: i32, y: i32, width: i32, height: i32) -> bool;
@@ -286,9 +290,14 @@ pub mod qobject {
         /// Recomputes the Shelf items while the Shelf is open.
         #[qinvokable]
         fn refresh_shelf(self: Pin<&mut AppController>);
-        /// Applies Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` to the Shelf window.
+        /// Styles the Shelf window as an overlay: a layer-shell surface on Linux, a
+        /// floating panel on macOS.
         #[qinvokable]
         fn style_shelf_window(self: &AppController);
+        /// Closes the Shelf on a click outside it while it's open without focus
+        /// (over a full-screen app, or Windows refused it focus). Windows only.
+        #[qinvokable]
+        fn set_shelf_watching_outside(self: &AppController, watching: bool);
         /// Sends what's dropped on the Shelf to this paired device from now on,
         /// remembered on this PC (#1167).
         #[qinvokable]
@@ -328,7 +337,7 @@ pub mod qobject {
         ) -> bool;
         /// Sends files, images, links, or text dropped onto the Shelf to the active phone.
         #[qinvokable]
-        fn drop_to_shelf(self: &AppController, urls: &QList_QVariant, text: &QString);
+        fn drop_to_shelf(self: &AppController, device: &QString, urls: &QList_QVariant, text: &QString);
         /// Opens, reveals, saves, or copies a Shelf item.
         #[qinvokable]
         fn activate_shelf_item(self: &AppController, kind: &QString, action: &QString, id_or_path: &QString);
@@ -425,6 +434,18 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "peerPermissions"]
         fn peer_permissions(self: &AppController, device: &QString) -> QString;
+        /// Settings' section chips (#293), all at once: for each section of
+        /// `rows`, JSON `{ section: [{ toggle, kinds, feature, pcFeature }] }`,
+        /// "need" when a switch that's on can't work on one of `devices`
+        /// (JSON `[{ id, role }]`) until it grants a permission or allows it,
+        /// "limited" when one works with a limit, or "" (section_status.rs).
+        #[qinvokable]
+        fn section_statuses(self: &AppController, devices: &QString, rows: &QString)
+        -> QMap_QString_QVariant;
+        /// How many Android permissions the phones and tablets among
+        /// `devices` (JSON `[{ id, role }]`) haven't allowed this PC.
+        #[qinvokable]
+        fn missing_permissions(self: &AppController, devices: &QString) -> i32;
         /// Asks a connected device to show where its user allows `what`
         /// (`"power"`, `"permission:<id>"` or `"allow:<toggle>"`).
         #[qinvokable]
@@ -489,6 +510,15 @@ pub mod qobject {
         /// Pins or unpins an item in local clipboard history.
         #[qinvokable]
         fn pin_clipboard_history(self: &AppController, id: &QString, pinned: bool);
+        /// Moves a pinned clipboard item before another pin, or to the end when `before_id` is empty.
+        #[qinvokable]
+        fn move_pinned_clipboard_history(self: &AppController, id: &QString, before_id: &QString);
+        /// Edits the text of one saved clipboard item.
+        #[qinvokable]
+        fn edit_clipboard_history_text(self: &AppController, id: &QString, text: &QString);
+        /// Clears recent clipboard history while keeping pinned items.
+        #[qinvokable]
+        fn clear_recent_clipboard_history(self: &AppController);
         /// Deletes one item from local clipboard history.
         #[qinvokable]
         fn delete_clipboard_history(self: &AppController, id: &QString);
@@ -661,9 +691,23 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "phoneToggleFailed"]
         fn phone_toggle_failed(self: Pin<&mut AppController>, device: QString, id: QString);
+        /// One of this PC's switches for a device didn't change; `reason`
+        /// says why, for the switch to show as it goes back.
+        #[qsignal]
+        #[cxx_name = "deviceToggleFailed"]
+        fn device_toggle_failed(
+            self: Pin<&mut AppController>,
+            device: QString,
+            name: QString,
+            reason: QString,
+        );
         /// A short message with a context action chip (e.g. a received clip).
         #[qsignal]
         fn toast_with_action(self: Pin<&mut AppController>, message: QString, action_label: QString);
+        /// What's under Nectar Island's pill, answering `lookUnderIsland`: 0
+        /// nothing, 1 an app window, 2 a full-screen app.
+        #[qsignal]
+        fn island_cover_found(self: Pin<&mut AppController>, cover: i32);
         /// Show the main window (tray click, second launch).
         #[qsignal]
         fn activate_requested(self: Pin<&mut AppController>);
@@ -788,6 +832,10 @@ pub struct AppControllerRust {
     localsend_peers_json: QString,
     shelf_open: bool,
     shelf_items: QString,
+    shelf_no_activate: bool,
+    /// When the Shelf last closed, so the tray click that took its focus away
+    /// (and closed it) doesn't open it again on the way up.
+    shelf_closed_at: Option<std::time::Instant>,
     media_flyout_open: bool,
     media_flyout_hover: bool,
     media_flyout_no_activate: bool,
@@ -1445,8 +1493,8 @@ impl cxx_qt::Initialize for qobject::AppController {
     }
 }
 
-/// The media tray icon was turned on or off, or set to stay when nothing
-/// plays (#911). Any thread.
+/// The media tray icon was turned on or off, set to stay when nothing plays
+/// (#911), or its hover setting changed (#1241). Any thread.
 pub fn media_tray_settings_changed() {
     #[cfg(any(windows, target_os = "linux"))]
     {
@@ -1458,9 +1506,9 @@ pub fn media_tray_settings_changed() {
 
 /// A click, menu pick or hover on the media tray icon (#911). Clicks and
 /// menu picks act on the player the tray acts on now, which the icon shows;
-/// resting the pointer on it opens Now playing beside it (#1067). A click set
-/// to something else (#1100) does what it does on the main icon, or opens
-/// the player's app.
+/// resting the pointer on it opens Now playing beside it (#1067) while its
+/// hover setting is on (#1241). A click set to something else (#1100) does
+/// what it does on the main icon, or opens the player's app.
 #[cfg(any(windows, target_os = "linux"))]
 fn on_media_tray_event(qt: &CxxQtThread<qobject::AppController>, event: crate::media_tray::Event) {
     use crate::{
@@ -1763,6 +1811,13 @@ fn on_tray_event(qt: &CxxQtThread<qobject::AppController>, event: tray::TrayEven
         tray::TrayEvent::CommandPalette => open_command_palette(qt),
         tray::TrayEvent::Shelf => {
             let _ = qt.queue(|object| object.toggle_shelf());
+        }
+        tray::TrayEvent::ShelfDismiss => {
+            let _ = qt.queue(|object| {
+                if object.shelf_open {
+                    object.close_shelf();
+                }
+            });
         }
         #[cfg(windows)]
         tray::TrayEvent::TypeOtp => crate::otp::type_latest(),
@@ -2314,7 +2369,11 @@ impl qobject::AppController {
             };
             crate::media_tray::NowPlaying::from_view(&player, phone)
         });
-        let view = crate::media_tray::view(now.as_ref(), crate::settings::media_tray_keep());
+        let view = crate::media_tray::view(
+            now.as_ref(),
+            crate::settings::media_tray_keep(),
+            crate::settings::media_tray_hover() == crate::settings::TrayHoverAction::Flyout,
+        );
         if self.rust().media_tray.is_none() {
             let qt = self.qt_thread();
             match platform::media_tray::MediaTray::create(move |event| on_media_tray_event(&qt, event)) {
@@ -2413,6 +2472,22 @@ impl qobject::AppController {
 
     pub fn pin_clipboard_history(&self, id: &QString, pinned: bool) {
         crate::clipboard::pin_history_item(&String::from(id), pinned);
+    }
+
+    pub fn move_pinned_clipboard_history(&self, id: &QString, before_id: &QString) {
+        let before_id = String::from(before_id);
+        crate::clipboard::move_pinned_history_item(
+            &String::from(id),
+            (!before_id.is_empty()).then_some(before_id.as_str()),
+        );
+    }
+
+    pub fn edit_clipboard_history_text(&self, id: &QString, text: &QString) {
+        crate::clipboard::edit_history_text(&String::from(id), &String::from(text));
+    }
+
+    pub fn clear_recent_clipboard_history(&self) {
+        crate::clipboard::clear_recent_history();
     }
 
     pub fn delete_clipboard_history(&self, id: &QString) {
@@ -2810,9 +2885,9 @@ impl qobject::AppController {
 
     /// Unlock with phone turned on or off for `id`: the credential provider is
     /// registered with the first phone (one administrator prompt) and removed
-    /// with the last.
+    /// with the last. Reads the database: runs on the switches' thread.
     #[cfg(windows)]
-    fn unlock_toggled(self: Pin<&mut Self>, id: DeviceId, on: bool) {
+    fn unlock_toggled(qt: CxxQtThread<qobject::AppController>, id: DeviceId, on: bool) {
         use crate::platform::unlock;
         let Some(node) = core_host::node() else { return };
         let others_on = node.paired_devices().unwrap_or_default().iter().any(|d| {
@@ -2821,7 +2896,6 @@ impl qobject::AppController {
                     .device_toggles(d.id)
                     .is_ok_and(|t| t.iter().any(|(n, v)| *n == nectarlink_core::unlock::TOGGLE && *v))
         });
-        let qt = self.qt_thread();
         let device = QString::from(&id.to_string());
         let arg = match (on, unlock::is_registered()) {
             (true, false) => unlock::REGISTER_ARG,
@@ -2880,6 +2954,55 @@ impl qobject::AppController {
         QString::from(&peer_permissions_json(&p).to_string())
     }
 
+    pub fn section_statuses(&self, devices: &QString, rows: &QString) -> QMap<QMapPair_QString_QVariant> {
+        use crate::section_status;
+        use std::collections::HashMap;
+        let devices = section_status::parse_devices(&String::from(devices));
+        let rows = section_status::parse_rows(&String::from(rows));
+        let ids: HashMap<String, DeviceId> =
+            devices.iter().filter_map(|d| Some((d.id.clone(), d.id.parse::<DeviceId>().ok()?))).collect();
+        // The matrices copied out once, so the switches are read without the hub held.
+        let matrices: HashMap<DeviceId, _> = core_host::host()
+            .hub
+            .read(|s| ids.values().filter_map(|id| Some((*id, s.matrices.get(id)?.clone()))).collect());
+        let node = core_host::node();
+        let mut switches: HashMap<DeviceId, Vec<(&'static str, bool)>> = HashMap::new();
+        let mut map = QMap::<QMapPair_QString_QVariant>::default();
+        for (section, rows) in &rows {
+            let status = section_status::section_status(
+                rows,
+                &devices,
+                |device, feature| matrices.get(ids.get(device)?)?.state(feature),
+                |device, toggle| {
+                    let (Some(id), Some(node)) = (ids.get(device), node.as_ref()) else { return false };
+                    // As device_toggles lists them: unlock only where it can work.
+                    if toggle == nectarlink_core::unlock::TOGGLE && why_no_unlock(node, *id).is_some() {
+                        return false;
+                    }
+                    let list =
+                        switches.entry(*id).or_insert_with(|| node.device_toggles(*id).unwrap_or_default());
+                    list.iter().any(|(name, on)| *name == toggle && *on)
+                },
+            );
+            map.insert(QString::from(section.as_str()), QVariant::from(&QString::from(status.as_str())));
+        }
+        map
+    }
+
+    pub fn missing_permissions(&self, devices: &QString) -> i32 {
+        let Some(node) = core_host::node() else { return 0 };
+        let devices = crate::section_status::parse_devices(&String::from(devices));
+        let missing = crate::section_status::missing_permissions(&devices, |device| {
+            device
+                .parse::<DeviceId>()
+                .ok()
+                .and_then(|id| node.peer_permissions(id).ok())
+                .map(|p| p.permissions.iter().map(|(_, allowed)| *allowed).collect())
+                .unwrap_or_default()
+        });
+        i32::try_from(missing).unwrap_or(i32::MAX)
+    }
+
     pub fn ask_peer(&self, device: &QString, what: &QString) {
         let (Some(id), Some(node)) = (super::parse_device(device), core_host::node()) else { return };
         let what = String::from(what);
@@ -2890,22 +3013,52 @@ impl qobject::AppController {
         });
     }
 
-    pub fn set_device_toggle(mut self: Pin<&mut Self>, device: &QString, name: &QString, on: bool) {
+    /// Returns at once: the switch has already moved. The database write and
+    /// what follows it run on the switches' thread, in order; the revision
+    /// moves when it's written, or `deviceToggleFailed` says why it wasn't.
+    pub fn set_device_toggle(self: Pin<&mut Self>, device: &QString, name: &QString, on: bool) {
         let (Some(id), Some(node)) = (super::parse_device(device), core_host::node()) else { return };
         let name_str = String::from(name);
-        if let Err(e) = node.set_device_toggle(id, &name_str, on) {
-            show_message(describe(&e));
+        // Turned off, control and screen sharing stop now, not after the write.
+        if name_str == "remote_input" && !on {
+            #[cfg(target_os = "linux")]
+            crate::pc_mirror::release_screencast_pointer(&id);
+            crate::remote::stop_all();
         }
-        #[cfg(windows)]
-        if name_str == nectarlink_core::unlock::TOGGLE {
-            self.as_mut().unlock_toggled(id, on);
+        if name_str == "pc_mirror" && !on {
+            crate::pc_mirror::stop_for(&id);
         }
-        if name_str == "remote_input" {
-            if !on {
-                #[cfg(target_os = "linux")]
-                crate::pc_mirror::release_screencast_pointer(&id);
-                crate::remote::stop_all();
+        let qt = self.qt_thread();
+        crate::switch_worker::run(move || {
+            if let Err(e) = node.set_device_toggle(id, &name_str, on) {
+                let reason = describe(&e);
+                let _ = qt.queue(move |mut object| {
+                    object.as_mut().device_toggle_failed(
+                        QString::from(&id.to_string()),
+                        QString::from(&name_str),
+                        QString::from(&reason),
+                    );
+                    let revision = object.toggles_revision.wrapping_add(1);
+                    object.as_mut().set_toggles_revision(revision);
+                });
+                return;
             }
+            #[cfg(windows)]
+            if name_str == nectarlink_core::unlock::TOGGLE {
+                Self::unlock_toggled(qt.clone(), id, on);
+            }
+            if name_str == "storage" {
+                crate::storage::sync();
+            }
+            let _ = qt.queue(move |mut object| {
+                object.as_mut().device_toggle_written(id, &name_str, on);
+            });
+        });
+    }
+
+    /// The rest of a device's switch once it's written, on the GUI thread.
+    fn device_toggle_written(mut self: Pin<&mut Self>, id: DeviceId, name: &str, on: bool) {
+        if name == "remote_input" {
             core_host::host().hub.update(|s| {
                 if s.remote_prompt == Some(id) {
                     s.remote_prompt = None;
@@ -2916,10 +3069,7 @@ impl qobject::AppController {
             });
             core_host::refresh_capabilities();
         }
-        if name_str == "pc_mirror" {
-            if !on {
-                crate::pc_mirror::stop_for(&id);
-            }
+        if name == "pc_mirror" {
             core_host::host().hub.update(|s| {
                 if s.pc_mirror_prompt.as_ref().is_some_and(|(d, _)| *d == id) {
                     s.pc_mirror_prompt = None;
@@ -2930,14 +3080,11 @@ impl qobject::AppController {
             });
             core_host::refresh_capabilities();
         }
-        if name_str == "media" && !on && crate::pc_audio_stream::is_enabled() {
+        if name == "media" && !on && crate::pc_audio_stream::is_enabled() {
             let streaming_to = crate::pc_audio_stream::target();
             if streaming_to.is_none_or(|phone| phone == id) {
                 crate::deck::play_on_phone(None);
             }
-        }
-        if name_str == "storage" {
-            crate::storage::sync();
         }
         let revision = self.toggles_revision.wrapping_add(1);
         self.as_mut().set_toggles_revision(revision);
@@ -3278,23 +3425,30 @@ impl qobject::AppController {
         }
     }
 
-    /// Toggles the slide-out Shelf panel at the screen edge without stealing focus.
+    /// Toggles the slide-out Shelf panel at the screen edge.
     pub fn toggle_shelf(mut self: Pin<&mut Self>) {
         if self.shelf_open {
             self.close_shelf();
-        } else {
+        } else if !self.rust().shelf_closed_at.is_some_and(|at| at.elapsed() < SHELF_REOPEN_GUARD) {
             SHELF_OPEN.store(true, Ordering::Relaxed);
             let idx = self.current_device;
             let json = compute_shelf_items_json(idx);
             self.as_mut().set_shelf_items(QString::from(&json));
+            // Over a full-screen game or video, taking focus can minimise it.
+            let no_activate = platform::tray::is_fullscreen_app_active();
+            self.as_mut().set_shelf_no_activate(no_activate);
             self.as_mut().set_shelf_open(true);
-            platform::tray::apply_no_activate_style_by_title(&shelf_title());
         }
     }
 
     pub fn close_shelf(mut self: Pin<&mut Self>) {
+        if self.shelf_open {
+            self.as_mut().rust_mut().shelf_closed_at = Some(std::time::Instant::now());
+        }
         SHELF_OPEN.store(false, Ordering::Relaxed);
+        platform::tray::set_shelf_watching(&shelf_title(), false);
         self.as_mut().set_shelf_open(false);
+        self.as_mut().set_shelf_no_activate(false);
         self.as_mut().set_shelf_items(QString::default());
     }
 
@@ -3334,11 +3488,18 @@ impl qobject::AppController {
         if *self.layer_shell_supported() {
             super::native::ffi::linux_attach_layer_shell_overlays();
         }
-        platform::tray::apply_no_activate_style_by_title(&shelf_title());
+        // The Shelf stays an activating panel on macOS: there's no full-screen
+        // check there, and click-away needs it to take focus.
+        #[cfg(target_os = "macos")]
+        platform::tray::apply_activating_overlay_style_by_title(&shelf_title());
         platform::tray::apply_no_activate_style_by_title(&crate::i18n::translate(
             "IslandWindow",
             "Nectar Island",
         ));
+    }
+
+    pub fn set_shelf_watching_outside(&self, watching: bool) {
+        platform::tray::set_shelf_watching(&shelf_title(), watching && self.shelf_open);
     }
 
     fn toggle_media_flyout(self: Pin<&mut Self>) {
@@ -3534,9 +3695,21 @@ impl qobject::AppController {
         super::native::ffi::start_external_drag("", &t)
     }
 
-    pub fn drop_to_shelf(&self, urls: &QList<QVariant>, text: &QString) {
-        let (Some(device), device_name, online) = resolve_shelf_device(self.current_device) else {
+    pub fn drop_to_shelf(&self, device: &QString, urls: &QList<QVariant>, text: &QString) {
+        let Some(device) = super::parse_device(device) else {
             show_message(tr!("App", "No phone is paired yet."));
+            return;
+        };
+        let target = core_host::host().hub.read(|s| {
+            s.device(&device).map(|d| {
+                (
+                    s.name_of(&device).unwrap_or_else(|| d.info.name.clone()),
+                    matches!(d.link, LinkState::Online { .. }),
+                )
+            })
+        });
+        let Some((device_name, online)) = target else {
+            show_message(describe(&Error::NotPaired));
             return;
         };
 
@@ -3711,8 +3884,11 @@ impl qobject::AppController {
         self.as_mut().set_guide_doc_open(false);
     }
 
-    pub fn island_cover(&self, x: i32, y: i32, width: i32, height: i32) -> i32 {
-        crate::platform::island_aware::cover((x, y, width, height))
+    pub fn look_under_island(&self, x: i32, y: i32, width: i32, height: i32) {
+        let qt = self.qt_thread();
+        crate::platform::island_aware::cover_in_background((x, y, width, height), move |cover| {
+            let _ = qt.queue(move |object| object.island_cover_found(cover));
+        });
     }
 
     pub fn pointer_inside(&self, x: i32, y: i32, width: i32, height: i32) -> bool {
@@ -5108,7 +5284,6 @@ fn refresh_home_if_needed(device: DeviceId, force_sms: bool, force_calls: bool, 
     }
 }
 
-/// Flattens a feature state for QML.
 /// The Shelf window's title as its QML shows it: windows are found by title,
 /// so in another language the English one isn't there.
 fn shelf_title() -> String {
@@ -5117,6 +5292,11 @@ fn shelf_title() -> String {
 
 /// Space between the tray media flyout and the taskbar, in logical pixels.
 const FLYOUT_GAP: i32 = 10;
+
+/// How long after the Shelf closes a toggle can't open it again. Clicking the
+/// tray icon while the Shelf is open takes its focus on mouse-down, which closes
+/// it, just before the click arrives and would open it again.
+const SHELF_REOPEN_GUARD: std::time::Duration = std::time::Duration::from_millis(260);
 
 /// The scale Qt adds on top of the monitor's: the app's UI size (set as
 /// `QT_SCALE_FACTOR` by `set_ui_scale` in app_helpers.cpp before Qt starts),

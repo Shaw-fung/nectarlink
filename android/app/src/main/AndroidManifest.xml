@@ -157,6 +157,10 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="content" android:mimeType="inode/directory" />
         </intent>
+        <!-- Samsung's Air command, which takes a stylus's side button: the
+             first-use pen hint says how to free it, only when it's there
+             (ui/remote/PcPen.kt). -->
+        <package android:name="com.samsung.android.service.aircommand" />
     </queries>
 
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
@@ -208,9 +212,12 @@
 
         <!-- Sending text to the PC: shared from other apps, or the clipboard
              (from the tile and the connection notification). No screen of
-             its own. -->
+             its own. It stays while shared files open, so turning the phone
+             or resizing split screen then mustn't start it again: that
+             would send the files twice. -->
         <activity
             android:name=".clipboard.SendActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
             android:exported="true"
             android:excludeFromRecents="true"
             android:label="@string/clip_share_label"
@@ -237,6 +244,23 @@
             <meta-data
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
+        </activity>
+
+        <!-- "Send to PC" in any app's text selection menu (#1237). Sends the
+             selected text and closes at once; it never returns text. -->
+        <activity
+            android:name=".clipboard.SendSelectionActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="@string/process_text_send"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
 
         <receiver

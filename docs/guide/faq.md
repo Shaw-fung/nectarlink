@@ -18,7 +18,7 @@ No. NectarLink works with any Android phone or tablet running Android 8.0 (API 2
 
 ### Do my phone and PC have to be on the same Wi-Fi network?
 
-By default, yes: NectarLink connects directly over your local network (Wi-Fi or Ethernet) or over a USB data cable (`On USB`). If you want your phone and PC to stay connected when you leave home on mobile data (LTE/5G) or use a separate Wi-Fi network, turn on **Connect over mobile data** in **Settings › Connection** on your PC and **Settings › Devices** on your phone.
+By default, yes: NectarLink connects directly over your local network (Wi-Fi or Ethernet) or over a USB data cable (`On USB`). If you want your phone and PC to stay connected when you leave home on mobile data (LTE/5G) or use a separate Wi-Fi network, turn on **Connect over mobile data** in **Settings › Connection** on your PC and **Settings › Connection** on your phone.
 
 ### Does my data pass through a server when I use **Connect over mobile data**?
 
@@ -46,9 +46,9 @@ No. Two PCs pair with each other and send files, the clipboard and links, ring e
 
 No. Every everyday feature works at the default `Standard` power level using normal Android permissions, and advanced features (`Elevated`) use Android's own Wireless Debugging, which runs a small helper as the shell user (`UID 2000`).
 
-If your phone is already rooted (Magisk, KernelSU or APatch), you can pick **Root** under **Start it with** when setting up Elevated, then tap **Set up**. NectarLink then starts the same helper through root, still as the shell user with the same permissions, so it needs no pairing and comes back by itself after a restart or away from Wi-Fi. NectarLink never asks for root unless you choose this.
+If your phone is already rooted (Magisk, KernelSU or APatch), you can pick **Root** under **Start it with** when setting up Elevated, then tap **Set up**. NectarLink then starts the same helper through root, still as the shell user with the same permissions, so it needs no pairing and comes back by itself after a restart or away from Wi-Fi. NectarLink never asks for root unless you choose this. Magisk needs version 26 or newer: older versions start the helper without the shell user's groups, so it can't open its connection, and NectarLink says so.
 
-If you already use [Shizuku](https://shizuku.rikka.app/), you can pick **Shizuku** under **Start it with** instead (it shows when Shizuku's app is installed). Shizuku asks once whether NectarLink may use it; after that Elevated starts through Shizuku whenever it runs, with no pairing of its own, and keeps working away from Wi-Fi. The helper is the same and runs as the shell user. If Shizuku runs with root, NectarLink doesn't use it: start Shizuku through Wireless debugging, or pick **Root**. After a restart, start Shizuku again, then open NectarLink once: Shizuku only tells apps it's running when they come to the front, and Elevated starts as soon as it hears.
+If you already use [Shizuku](https://shizuku.rikka.app/), you can pick **Shizuku** under **Start it with** instead (it shows when Shizuku's app is installed). Shizuku asks once whether NectarLink may use it; after that Elevated starts through Shizuku whenever it runs, with no pairing of its own, and keeps working away from Wi-Fi. The helper is the same and runs as the shell user. If Shizuku runs with root, NectarLink doesn't use it: start Shizuku through Wireless debugging, or pick **Root**. After a restart, start Shizuku again, then open NectarLink once: Shizuku only tells apps it's running when they come to the front, and Elevated starts as soon as it hears. If Android closes NectarLink in the background, Shizuku keeps the helper running and NectarLink picks it back up when it starts again, without waiting to be opened. Turning Elevated off stops the helper too.
 
 ### Why does Android 13+ gray out the Notification access or Accessibility switch ("Restricted settings")?
 
@@ -84,5 +84,5 @@ No. Password managers on both Windows (such as 1Password, Bitwarden, and KeePass
 
 ### How do I delete my local history or unpair a device?
 
-- To wipe your local history and caches while keeping your paired devices and settings, open **Settings › Storage and privacy** on Windows (or **Settings › Features & Data › Data & storage** on Android) and click **Clear everything...** (or click **Clear** next to any individual category such as **Clipboard history**, **Notification history**, **Cross-device timeline**, **Cached messages**, or **Photo thumbnails**).
-- To unpair a device, open **Settings › Devices** on either app and click **Unpair**. Both devices remove each other from their trust store and drop any queued items for that peer.
+- To wipe your local history and caches while keeping your paired devices and settings, open **Settings › Storage and privacy** on Windows (or **Settings › Storage and privacy** on Android) and click **Clear everything...** (or click **Clear** next to any individual category such as **Clipboard history**, **Notification history**, **Cross-device timeline**, **Cached messages**, or **Photo thumbnails**).
+- To unpair a device, open **Settings › Devices** on the PC, or the device in **Settings › Your devices** on the phone, and click **Unpair**. Both devices remove each other from their trust store and drop any queued items for that peer.

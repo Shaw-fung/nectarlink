@@ -201,6 +201,7 @@ Item {
     // ---- Left pane: Recent calls and Contacts ----
     Item {
         id: list
+        anchors.left: parent.left
         visible: !page.phoneOffline
         width: Math.min(370, Math.max(280, page.width * 0.36))
         height: parent.height
@@ -462,6 +463,7 @@ Item {
                     text: page.query.length > 0 ? qsTr("No contacts match.") : qsTr("No contacts on this phone.")
                 }
             }
+            ScrollRail { flick: contactList }
         }
 
         Divider { anchors.right: parent.right; width: 1; height: parent.height }
@@ -505,6 +507,7 @@ Item {
                         height: 44
                         Item {
                             id: detailAvatar
+                            anchors.left: parent.left
                             width: 40; height: 40
                             anchors.verticalCenter: parent.verticalCenter
                             RoundedImage {
@@ -846,8 +849,11 @@ Item {
                             muted: true
                             width: Math.min(Math.ceil(implicitWidth), simChoice.width)
                             horizontalAlignment: simChoice.fitsInline ? Text.AlignLeft : Text.AlignHCenter
+                            // Inline, the label comes first: on the right in a
+                            // right-to-left language.
+                            readonly property real lead: Math.floor((simChoice.width - (width + simChoice.inlineGap + simSegmented.width)) / 2)
                             x: simChoice.fitsInline
-                                ? Math.floor((simChoice.width - (width + simChoice.inlineGap + simSegmented.width)) / 2)
+                                ? (LayoutMirroring.enabled ? simChoice.width - lead - width : lead)
                                 : Math.floor((simChoice.width - width) / 2)
                             y: simChoice.fitsInline
                                 ? Math.round((simChoice.height - height) / 2)
@@ -860,7 +866,8 @@ Item {
                             value: PhoneCall.sim
                             onPicked: (v) => PhoneCall.chooseSim(v)
                             x: simChoice.fitsInline
-                                ? callWithLabel.x + callWithLabel.width + simChoice.inlineGap
+                                ? (LayoutMirroring.enabled ? callWithLabel.x - simChoice.inlineGap - width
+                                    : callWithLabel.x + callWithLabel.width + simChoice.inlineGap)
                                 : Math.floor((simChoice.width - width) / 2)
                             y: simChoice.fitsInline
                                 ? Math.round((simChoice.height - height) / 2)
@@ -991,7 +998,8 @@ Item {
 
             Item {
                 id: callFace
-                x: 20
+                anchors.left: parent.left
+                anchors.leftMargin: 20
                 anchors.verticalCenter: parent.verticalCenter
                 width: 40; height: 40
                 RoundedImage {
@@ -1122,7 +1130,8 @@ Item {
 
         Row {
             id: sectionLabel
-            x: 20
+            anchors.left: parent.left
+            anchors.leftMargin: 20
             height: crow.showSection ? 28 : 0
             visible: crow.showSection
             spacing: 6
@@ -1160,7 +1169,8 @@ Item {
 
             Item {
                 id: contactFace
-                x: 20
+                anchors.left: parent.left
+                anchors.leftMargin: 20
                 anchors.verticalCenter: parent.verticalCenter
                 width: 40; height: 40
                 RoundedImage {

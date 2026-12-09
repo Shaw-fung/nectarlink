@@ -8,7 +8,10 @@ import app.nectarlink
 // option in Appearance, and every narrow window) lists them all, each
 // folding open where it is. A feature's section has a card for each paired
 // device with its switches, greyed with the reason when that device hasn't
-// allowed something yet, all read from the capability matrix.
+// allowed something yet, all read from the capability matrix. Opening it
+// builds only what's on screen: the other sections build in the background
+// after the first frame (SettingsSection), and each sheet the first time it
+// opens (OnDemand).
 Item {
     id: page
     property bool active: false
@@ -21,6 +24,8 @@ Item {
     readonly property bool wideLayout: page.width >= 680
     // Below 680 px both layouts fold (#813).
     readonly property bool onePage: Preferences.settingsLayout === "one_page" || !wideLayout
+    // A right-to-left language: the sidebar on the right.
+    readonly property bool rtl: LayoutMirroring.enabled
 
     SettingsLogic { id: settingsLogic }
     SettingsFolds {
@@ -69,7 +74,7 @@ Item {
         { id: "notifications", group: "features", title: qsTr("Notifications"), icon: StrokeIcons.settingsBell, subtitle: qsTr("Both ways, quiet times and battery alerts") },
         { id: "photos", group: "features", title: qsTr("Photos"), icon: Icons.photo, subtitle: qsTr("Recent photos and backup") },
         { id: "files", group: "features", title: qsTr("Files"), icon: StrokeIcons.settingsFolder, subtitle: qsTr("Both ways, folder sync and sending") },
-        { id: "clipboard", group: "features", title: qsTr("Clipboard"), icon: StrokeIcons.settingsClipboard, subtitle: qsTr("Copy on one device, paste on another") },
+        { id: "clipboard", group: "features", title: qsTr("Clipboard"), icon: StrokeIcons.clipboard, subtitle: qsTr("Copy on one device, paste on another") },
         { id: "screen", group: "features", title: qsTr("Screen"), icon: StrokeIcons.settingsScreen, subtitle: qsTr("Mirroring, app windows and sharing this PC") },
         { id: "camera", group: "features", title: qsTr("Camera"), icon: StrokeIcons.settingsCamera, subtitle: qsTr("Webcam, photos and scans") },
         { id: "sound", group: "features", title: qsTr("Sound and media"), icon: StrokeIcons.settingsSound, subtitle: qsTr("Media controls, phone sound and the microphone") },
@@ -149,7 +154,7 @@ Item {
         ],
         clipboard: [
             { toggle: "clipboard", feature: ["clipboard.pc_to_phone", "clipboard.auto_phone_to_pc"], pcFeature: "pc.clipboard",
-              icon: StrokeIcons.settingsClipboard, kinds: ["phone", "tablet", "pc"],
+              icon: StrokeIcons.clipboard, kinds: ["phone", "tablet", "pc"],
               title: qsTr("Clipboard"), description: qsTr("Copied text and images, both ways.") }
         ],
         screen: [
@@ -184,17 +189,20 @@ Item {
         ]
     })
 
-    // The problem chip on each header: something switched on that can't
-    // work on some device yet, or works with a limit (#293).
-    readonly property var statuses: {
-        void settingsLogic.revision
-        void settingsLogic.devices
+    // Every section's rows as the chips read them, for the Rust side.
+    readonly property string chipRows: {
         const out = {}
         for (const id in featureRows) {
             // The unlock row is checked on phones, where it lives in lockExtra.
             const rows = featureRows[id].map((r) => r.toggle === "unlock" ? Object.assign({}, r, { kinds: ["phone"] }) : r)
-            out[id] = settingsLogic.sectionStatus(rows)
+            out[id] = settingsLogic.chipRows(rows)
         }
+        return JSON.stringify(out)
+    }
+    // The problem chip on each header: something switched on that can't
+    // work on some device yet, or works with a limit (#293).
+    readonly property var statuses: {
+        const out = settingsLogic.sectionStatuses(page.chipRows)
         const n = settingsLogic.missingPermissions()
         out.permissions = n > 0
             ? { kind: "need", text: n === 1 ? qsTr("1 to allow") : qsTr("%1 to allow").arg(n) }
@@ -228,9 +236,57 @@ Item {
         return null
     }
 
+    // Opening Settings builds only the section on screen; the others build
+    // in the background once it has drawn (SettingsSection.prefetch).
+    property bool buildRest: false
+    Connections {
+        target: page.Window.window
+        enabled: !page.buildRest
+        function onFrameSwapped() { page.buildRest = true }
+    }
+    // A window that never draws (hidden) still gets there.
+    Timer {
+        running: !page.buildRest
+        interval: 500
+        onTriggered: page.buildRest = true
+    }
+
+    // Search and links read the rows themselves: a section not built yet is
+    // built now, and one building in the background finishes now.
+    function loadSection(id) {
+        const section = sectionItem(id)
+        if (section)
+            section.load()
+        return section
+    }
+    function loadAllSections() {
+        const kids = column.children
+        for (let i = 0; i < kids.length; i++)
+            if (typeof kids[i].settingsSection === "string" && kids[i].settingsSection.length > 0)
+                kids[i].load()
+    }
+
+    // An item by its object name, anywhere under `item`.
+    function findNamed(item, name) {
+        if (!item) return null
+        if (item.objectName === name) return item
+        const kids = item.children
+        for (let i = 0; i < kids.length; i++) {
+            const hit = findNamed(kids[i], name)
+            if (hit) return hit
+        }
+        return null
+    }
+
+    // Quit NectarLink, at the foot of General.
+    function quitRow() {
+        return findNamed(loadSection("general"), "quitFooter")
+    }
+
     function findSettings(query) {
         const words = query.toLowerCase().split(/\s+/).filter(w => w.length > 0)
         if (words.length === 0) return []
+        loadAllSections()
         const rows = []
         const kids = column.children
         for (let i = 0; i < kids.length; i++) {
@@ -243,7 +299,7 @@ Item {
             rows.push({ section: categories[i].id, title: categories[i].title, description: categories[i].subtitle, item: null })
         // Quit NectarLink, at the foot of General.
         rows.push({ section: "general", title: qsTr("Quit NectarLink"),
-                    description: qsTr("Stop running on this PC until you open it again"), item: quitFooter,
+                    description: qsTr("Stop running on this PC until you open it again"), item: quitRow(),
                     keywords: "quit exit close stop shut down " + qsTr("quit exit close stop shut down") })
         const matches = (row) => {
             const text = (row.title + " " + row.description + " " + (row.keywords || "") + " "
@@ -307,7 +363,7 @@ Item {
             "sync-clipboard": qsTr("Sync clipboard")
         }
         const rows = []
-        collectRows(sectionItem(section), section, rows)
+        collectRows(loadSection(section), section, rows)
         const hit = rows.find((r) => r.item.newKey === key || r.item.objectName === key || r.title === titles[key])
         return hit ? hit.item : null
     }
@@ -324,8 +380,8 @@ Item {
             const pos = row.mapToItem(column, 0, 0)
             const max = Math.max(0, contentFlickable.contentHeight - contentFlickable.height)
             contentFlickable.contentY = Math.max(0, Math.min(max, pos.y + column.y - 24))
-            if (row === quitFooter) {
-                quitFooter.flash()
+            if (row.objectName === "quitFooter") {
+                row.flash()
                 return
             }
             rowFlash.x = pos.x - 6
@@ -356,10 +412,19 @@ Item {
     readonly property var languages: { try { return JSON.parse(Preferences.languages()) } catch (e) { return [] } }
     readonly property var activeCategoryObj: category(page.currentSection) || categories[0]
 
-    function syncSectionSideEffects() {
+    // The Camera section's preview, once that section is built (it registers
+    // itself: the section loads lazily, so its ids aren't visible from here).
+    property Item webcamPreview: null
+
+    function syncWebcamPreview() {
         Webcam.setPreviewVisible("settings", page.active && page.sectionShown("camera")
+                                 && page.webcamPreview !== null && page.webcamPreview.inView
                                  && page.Window.window !== null && page.Window.window.visible
                                  && page.Window.window.visibility !== Window.Minimized)
+    }
+
+    function syncSectionSideEffects() {
+        syncWebcamPreview()
         if (page.active && (page.sectionShown("storage") || page.sectionShown("appearance")))
             AppController.refreshDataRetention()
         // Synced folders on screen: folder sync looks every minute again.
@@ -469,7 +534,8 @@ Item {
             return
         contentFlickable.contentY = 0
         if (!Theme.reduceMotion) {
-            column.opacity = 0.35
+            // The same values sectionAnim starts from, so nothing jumps.
+            column.opacity = 0.45
             sectionTranslate.y = 5
             Qt.callLater(() => sectionAnim.restart())
         } else {
@@ -505,6 +571,33 @@ Item {
         }
     }
 
+    // Chat notes kept `days` days (0: off). A shorter period deletes the
+    // older notes at once, so it asks first, saying how many; Cancel keeps
+    // the setting as it was. Nothing to delete: no question.
+    function pickChatRetention(days) {
+        const n = Number(days)
+        if (n === Preferences.chatRetentionDays)
+            return
+        const doomed = n > 0 ? Preferences.chatNotesOlderThan(n) : 0
+        const apply = () => {
+            Preferences.chatRetentionDays = n
+            AppController.refreshDataRetention()
+        }
+        if (doomed === 0) {
+            apply()
+            return
+        }
+        const title = doomed === 1 ? qsTr("Delete 1 chat note?")
+            : doomed > 1 ? qsTr("Delete %1 chat notes?").arg(doomed)
+            : qsTr("Delete older chat notes?")
+        const detail = n === 1
+            ? qsTr("Chat notes on this PC older than a day are deleted now. Files stay, and your other devices keep their copies.")
+            : n === 7
+            ? qsTr("Chat notes on this PC older than a week are deleted now. Files stay, and your other devices keep their copies.")
+            : qsTr("Chat notes on this PC older than %1 days are deleted now. Files stay, and your other devices keep their copies.").arg(n)
+        clearOneSheet.load().ask(title, detail, apply, qsTr("Delete"))
+    }
+
     function formatRetentionBytes(bytes) {
         const b = Number(bytes || 0)
         const locale = Qt.locale()
@@ -527,32 +620,52 @@ Item {
         try { return JSON.parse(PhotoBackup.phones || "[]") } catch (e) { return [] }
     }
     readonly property string backupPhoneIds: backupPhones.map((p) => p.id).join(",")
+    // Folder sync and automation rules. Their rows are made from how many
+    // there are, which changes only when a rule comes or goes, and read
+    // their rule by position: turning one on or off doesn't make the rows
+    // (and the switch in each) again.
+    readonly property var folderSyncRules: {
+        try { return JSON.parse(Preferences.folderSyncRulesJson || "[]") } catch (e) { return [] }
+    }
+    readonly property int folderSyncRuleCount: folderSyncRules.length
+    readonly property var automationRules: {
+        try { return JSON.parse(Preferences.automationRulesJson || "[]") } catch (e) { return [] }
+    }
+    readonly property int automationRuleCount: automationRules.length
     readonly property string unlockDescription: qsTr("Unlock the lock screen with your fingerprint on the phone. Off by default; asks for an administrator once.")
 
-    FolderDialog {
+    OnDemand {
         id: photoBackupFolderPicker
+        FolderDialog {
         property string deviceId
         title: qsTr("Back up photos to")
         onAccepted: PhotoBackup.chooseFolder(deviceId, selectedFolder.toString())
     }
+    }
 
-    FolderDialog {
+    OnDemand {
         id: folderSyncPcPicker
+        FolderDialog {
         title: qsTr("Sync into")
-        onAccepted: folderSyncSheet.pcBase = Preferences.localFolder(selectedFolder.toString())
+            onAccepted: folderSyncSheet.load().pcBase = Preferences.localFolder(selectedFolder.toString())
+        }
     }
 
     // Both open in the folder used now, a real folder on a drive, and pass
     // on where the picker ended up if it names no folder of its own (#1102).
-    FolderDialog {
+    OnDemand {
         id: recordingsFolderPicker
+        FolderDialog {
+            id: picker
         title: qsTr("Save recordings in")
         currentFolder: Preferences.folderUrl(Preferences.recordingsFolder)
-        onAccepted: Preferences.chooseRecordingsFolder(page.pickedFolder(recordingsFolderPicker))
+            onAccepted: Preferences.chooseRecordingsFolder(page.pickedFolder(picker))
+        }
     }
 
-    FileDialog {
+    OnDemand {
         id: ringSoundPicker
+        FileDialog {
         title: qsTr("Choose a ring sound")
         fileMode: FileDialog.OpenFile
         nameFilters: [qsTr("Sounds (%1)").arg(Preferences.ringSoundPatterns())]
@@ -560,6 +673,7 @@ Item {
             page.stopRingPreview()
             Preferences.chooseRingSound(selectedFile.toString())
         }
+    }
     }
 
     // The ring sound's Play button turns into Stop while it plays. The
@@ -575,11 +689,14 @@ Item {
         Preferences.stopRingSoundPreview()
     }
 
-    FolderDialog {
+    OnDemand {
         id: receivedFolderPicker
+        FolderDialog {
+            id: picker
         title: qsTr("Save received files in")
         currentFolder: Preferences.folderUrl(Preferences.receivedFolder)
-        onAccepted: Preferences.chooseReceivedFolder(page.pickedFolder(receivedFolderPicker))
+            onAccepted: Preferences.chooseReceivedFolder(page.pickedFolder(picker))
+        }
     }
 
     // The folder a FolderDialog was accepted with, as a URL string.
@@ -591,8 +708,11 @@ Item {
     // ---- The sidebar: the sections in their groups (wide windows, Sidebar layout) ----
     SettingsNav {
         id: categoryRail
+        objectName: "settingsSidebar"
         visible: !page.onePage
-        x: Theme.contentPadding
+        // On the right in a right-to-left language, as the pages follow.
+        anchors.left: parent.left
+        anchors.leftMargin: Theme.contentPadding
         y: Theme.contentPadding
         width: 232
         height: parent.height - Theme.contentPadding * 2
@@ -607,12 +727,12 @@ Item {
     // Search and the settings:quit link find Quit NectarLink in General:
     // scrolled into view, focused and flashed, never quit.
     function focusQuit() {
-        showSection("general", quitFooter)
+        showSection("general", quitRow())
     }
 
     Rectangle {
         visible: !page.onePage
-        x: categoryRail.x + categoryRail.width + 16
+        x: page.rtl ? categoryRail.x - 16 - width : categoryRail.x + categoryRail.width + 16
         y: Theme.contentPadding
         width: 1
         height: parent.height - Theme.contentPadding * 2
@@ -624,9 +744,10 @@ Item {
     ScrollRail { flick: contentFlickable }
     Flickable {
         id: contentFlickable
-        x: page.onePage ? 0 : (categoryRail.x + categoryRail.width + 33)
+        objectName: "settingsContent"
+        x: page.onePage || page.rtl ? 0 : (categoryRail.x + categoryRail.width + 33)
         y: 0
-        width: parent.width - x
+        width: page.onePage ? parent.width : parent.width - Theme.contentPadding - categoryRail.width - 33
         height: parent.height
         contentHeight: column.height + Theme.contentPadding * 2
         boundsBehavior: Flickable.StopAtBounds
@@ -710,6 +831,7 @@ Item {
 
                 Rectangle {
                     id: searchBox
+                    anchors.left: parent.left
                     width: parent.width - (foldAllButton.visible && !searchRow.stacked ? foldAllButton.width + 8 : 0)
                     height: 40
                     radius: Theme.graphite ? Theme.radiusSm : height / 2
@@ -759,7 +881,10 @@ Item {
                 Button {
                     id: foldAllButton
                     visible: page.onePage && folds.open.length > 0
-                    x: searchRow.stacked ? 0 : searchRow.width - width
+                    // After the search box, or under its start when stacked;
+                    // mirrored in a right-to-left language.
+                    x: page.rtl ? (searchRow.stacked ? searchRow.width - width : 0)
+                        : (searchRow.stacked ? 0 : searchRow.width - width)
                     y: searchRow.stacked ? searchBox.height + 8 : Math.round((searchBox.height - height) / 2)
                     variant: "text"
                     size: "sm"
@@ -851,8 +976,10 @@ Item {
                 shown: page.sectionShown("devices")
                 isNew: page.newSections.indexOf("devices") >= 0
                 badgeText: DeviceList.count > 0 ? String(DeviceList.count) : ""
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("devices")
 
+                SettingsBody {
                 // No devices yet.
                 Card {
                     width: parent.width
@@ -892,18 +1019,21 @@ Item {
                     }
                 }
 
-                // Every paired device, stacked.
+                // Every paired device, stacked. By ID: a phone coming near or
+                // going would otherwise make its card, and its switch, again.
                 Repeater {
-                    model: settingsLogic.devices
+                    model: settingsLogic.deviceIds.length > 0 ? settingsLogic.deviceIds.split(",") : []
                     delegate: Card {
                         id: deviceCard
-                        required property var modelData
-                        readonly property string deviceId: modelData.id
-                        readonly property string name: modelData.name
-                        readonly property bool online: modelData.online
-                        readonly property bool isPc: modelData.role === "pc"
-                        readonly property string proximity: modelData.proximity || ""
-                        readonly property bool awayControl: Boolean(modelData.awayControl)
+                        // The device's ID.
+                        required property string modelData
+                        readonly property var device: settingsLogic.device(modelData) || ({})
+                        readonly property string deviceId: modelData
+                        readonly property string name: device.name || ""
+                        readonly property bool online: Boolean(device.online)
+                        readonly property bool isPc: device.role === "pc"
+                        readonly property string proximity: device.proximity || ""
+                        readonly property bool awayControl: Boolean(device.awayControl)
                         width: parent.width
 
                         Accessible.role: Accessible.Grouping
@@ -916,7 +1046,7 @@ Item {
                                 width: parent.width
                                 spacing: 12
                                 Avatar {
-                                    strokeIconPath: deviceCard.modelData.role === "tablet" ? StrokeIcons.settingsTablet
+                                    strokeIconPath: deviceCard.device.role === "tablet" ? StrokeIcons.settingsTablet
                                         : deviceCard.isPc ? StrokeIcons.settingsPc : StrokeIcons.settingsPhone
                                     emphasized: deviceCard.online
                                 }
@@ -947,9 +1077,10 @@ Item {
                                     text: qsTr("Unpair")
                                     Accessible.name: qsTr("Unpair %1").arg(deviceCard.name)
                                     onClicked: {
-                                        unpairSheet.deviceId = deviceCard.deviceId
-                                        unpairSheet.deviceName = deviceCard.name
-                                        unpairSheet.open()
+                                            const sheet = unpairSheet.load()
+                                            sheet.deviceId = deviceCard.deviceId
+                                            sheet.deviceName = deviceCard.name
+                                            sheet.open()
                                     }
                                 }
                             }
@@ -1016,10 +1147,11 @@ Item {
                                     enabled: Qt.platform.os !== "osx"
                                     text: qsTr("Choose network")
                                     onClicked: {
-                                        hotspotSheet.deviceId = deviceCard.deviceId
-                                        hotspotSheet.row = hotspotRow
-                                        hotspotSheet.networks = JSON.parse(AppController.wifiNetworks() || "[]")
-                                        hotspotSheet.open()
+                                            const sheet = hotspotSheet.load()
+                                            sheet.deviceId = deviceCard.deviceId
+                                            sheet.row = hotspotRow
+                                            sheet.networks = JSON.parse(AppController.wifiNetworks() || "[]")
+                                            sheet.open()
                                     }
                                 }
                             }
@@ -1098,6 +1230,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // YOUR DEVICES: Permissions
@@ -1113,6 +1246,7 @@ Item {
                 isNew: page.newSections.indexOf("permissions") >= 0
                 chipKind: page.statusOf("permissions").kind
                 chipText: page.statusOf("permissions").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("permissions")
 
                 PermissionsSection {
@@ -1134,6 +1268,7 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("install_phone")
                 isNew: page.newSections.indexOf("install_phone") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("install_phone")
 
                 Loader {
@@ -1160,8 +1295,10 @@ Item {
                 isNew: page.newSections.indexOf("calls") >= 0
                 chipKind: page.statusOf("calls").kind
                 chipText: page.statusOf("calls").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("calls")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -1196,7 +1333,11 @@ Item {
                                 return mic ? mic.name : (Qt.platform.os === "windows" ? qsTr("Windows default") : qsTr("System default"))
                             }
                             description: qsTr("Talking through this PC on a call records %1.").arg(micName)
-                            Component.onCompleted: PhoneCall.refreshCallMics()
+                            // Listed (on a worker) each time Calls shows, not
+                            // whenever Settings is built.
+                            readonly property bool listWanted: page.active && page.sectionShown("calls")
+                            onListWantedChanged: if (listWanted) PhoneCall.refreshCallMics()
+                            Component.onCompleted: if (listWanted) PhoneCall.refreshCallMics()
                             Button {
                                 variant: "outline"
                                 size: "sm"
@@ -1245,6 +1386,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Messages
@@ -1260,8 +1402,10 @@ Item {
                 isNew: page.newSections.indexOf("messages") >= 0
                 chipKind: page.statusOf("messages").kind
                 chipText: page.statusOf("messages").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("messages")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -1312,6 +1456,7 @@ Item {
                     onActivated: page.showSection("clipboard")
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Notifications
@@ -1327,8 +1472,10 @@ Item {
                 isNew: page.newSections.indexOf("notifications") >= 0
                 chipKind: page.statusOf("notifications").kind
                 chipText: page.statusOf("notifications").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("notifications")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -1377,6 +1524,29 @@ Item {
                                 label: qsTr("Notification sound")
                                 checked: Preferences.notificationSound
                                 onToggled: (on) => Preferences.notificationSound = on
+                            }
+                        }
+                        Divider { width: parent.width }
+                        // #1090: what media here does while a phone notification sounds.
+                        ListRow {
+                            id: notificationMediaRow
+                            // settings:notifications:notification-media
+                            objectName: "notification-media"
+                            width: parent.width
+                            iconPath: StrokeIcons.pause
+                            newKey: "notification-media"
+                            title: qsTr("Media during notification sounds")
+                            description: qsTr("When a notification makes a sound on your phone, media here pauses or gets quieter for a moment. Needs Android 10 or later.")
+                            property string searchKeywords: qsTr("Pause media for notifications")
+                            Segmented {
+                                maxWidth: Math.max(180, notificationMediaRow.width - 32)
+                                options: [
+                                    { value: "pause", label: qsTr("Pause") },
+                                    { value: "lower", label: qsTr("Lower the volume") },
+                                    { value: "nothing", label: qsTr("Nothing") }
+                                ]
+                                value: Preferences.notificationMedia
+                                onPicked: (val) => Preferences.notificationMedia = val
                             }
                         }
                         // Each phone owns this switch (#862); the PC shows it.
@@ -1582,6 +1752,7 @@ Item {
                     onActivated: page.showSection("storage")
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Photos
@@ -1597,8 +1768,10 @@ Item {
                 isNew: page.newSections.indexOf("photos") >= 0
                 chipKind: page.statusOf("photos").kind
                 chipText: page.statusOf("photos").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("photos")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -1661,8 +1834,9 @@ Item {
                                             size: "sm"
                                             text: qsTr("Choose folder")
                                             onClicked: {
-                                                photoBackupFolderPicker.deviceId = backupDelegate.phone.id
-                                                photoBackupFolderPicker.open()
+                                                    const picker = photoBackupFolderPicker.load()
+                                                    picker.deviceId = backupDelegate.phone.id
+                                                    picker.open()
                                             }
                                         }
                                     }
@@ -1703,6 +1877,7 @@ Item {
                     onActivated: page.showSection("files")
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Files
@@ -1718,8 +1893,10 @@ Item {
                 isNew: page.newSections.indexOf("files") >= 0
                 chipKind: page.statusOf("files").kind
                 chipText: page.statusOf("files").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("files")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -1927,25 +2104,26 @@ Item {
                                         ? DeviceList.deviceIdAt(Math.min(Math.max(0, AppController.currentDevice), DeviceList.count - 1)) || ""
                                         : ""
                                     enabled: phoneId.length > 0
-                                    onClicked: folderSyncSheet.openFor(phoneId)
+                                        onClicked: folderSyncSheet.load().openFor(phoneId)
                                 }
                             }
                         }
                         Repeater {
-                            model: { try { return JSON.parse(Preferences.folderSyncRulesJson || "[]") } catch (e) { return [] } }
+                            model: page.folderSyncRuleCount
                             delegate: Column {
                                 id: syncRuleDelegate
-                                required property var modelData
+                                required property int index
+                                readonly property var rule: page.folderSyncRules[index] || ({})
                                 width: parent.width
                                 Divider { width: parent.width }
                                 ListRow {
                                     width: parent.width
                                     iconPath: StrokeIcons.folder
-                                    title: syncRuleDelegate.modelData.phoneFolder + (syncRuleDelegate.modelData.mode === "two_way" ? " ⇄ " : syncRuleDelegate.modelData.mode === "one_way_pc_to_phone" ? " ← " : " → ") + syncRuleDelegate.modelData.pcFolder
-                                    description: syncRuleDelegate.modelData.mode === "two_way" && syncRuleDelegate.modelData.removeDeleted ? qsTr("Two-way sync · conflict copies kept · deletions go across")
-                                        : syncRuleDelegate.modelData.mode === "two_way" ? qsTr("Two-way sync · conflict copies kept")
-                                        : syncRuleDelegate.modelData.mode === "one_way_pc_to_phone" ? qsTr("One-way · PC to phone")
-                                        : syncRuleDelegate.modelData.removeDeleted ? qsTr("One-way · phone to PC · removes files deleted on the phone")
+                                    title: syncRuleDelegate.rule.phoneFolder + (syncRuleDelegate.rule.mode === "two_way" ? " ⇄ " : syncRuleDelegate.rule.mode === "one_way_pc_to_phone" ? " ← " : " → ") + syncRuleDelegate.rule.pcFolder
+                                    description: syncRuleDelegate.rule.mode === "two_way" && syncRuleDelegate.rule.removeDeleted ? qsTr("Two-way sync · conflict copies kept · deletions go across")
+                                        : syncRuleDelegate.rule.mode === "two_way" ? qsTr("Two-way sync · conflict copies kept")
+                                        : syncRuleDelegate.rule.mode === "one_way_pc_to_phone" ? qsTr("One-way · PC to phone")
+                                        : syncRuleDelegate.rule.removeDeleted ? qsTr("One-way · phone to PC · removes files deleted on the phone")
                                         : qsTr("One-way · phone to PC")
                                     Row {
                                         spacing: 8
@@ -1955,7 +2133,7 @@ Item {
                                             size: "sm"
                                             iconPath: Icons.edit
                                             text: qsTr("Edit")
-                                            onClicked: folderSyncSheet.openToEdit(syncRuleDelegate.modelData)
+                                                onClicked: folderSyncSheet.load().openToEdit(syncRuleDelegate.rule)
                                         }
                                         Button {
                                             anchors.verticalCenter: parent.verticalCenter
@@ -1963,13 +2141,14 @@ Item {
                                             size: "sm"
                                             iconPath: Icons.trash
                                             text: qsTr("Remove")
-                                            onClicked: Preferences.removeFolderSyncRule(syncRuleDelegate.modelData.id)
+                                            onClicked: Preferences.removeFolderSyncRule(syncRuleDelegate.rule.id)
                                         }
                                         Toggle {
+                                            objectName: "syncRuleToggle:" + syncRuleDelegate.rule.id
                                             anchors.verticalCenter: parent.verticalCenter
-                                            label: syncRuleDelegate.modelData.phoneFolder
-                                            checked: Boolean(syncRuleDelegate.modelData.enabled)
-                                            onToggled: (on) => Preferences.setFolderSyncRuleEnabled(syncRuleDelegate.modelData.id, on)
+                                            label: syncRuleDelegate.rule.phoneFolder
+                                            checked: Boolean(syncRuleDelegate.rule.enabled)
+                                            onToggled: (on) => Preferences.setFolderSyncRuleEnabled(syncRuleDelegate.rule.id, on)
                                         }
                                     }
                                 }
@@ -2012,6 +2191,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Clipboard
@@ -2027,8 +2207,10 @@ Item {
                 isNew: page.newSections.indexOf("clipboard") >= 0
                 chipKind: page.statusOf("clipboard").kind
                 chipText: page.statusOf("clipboard").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("clipboard")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -2135,6 +2317,7 @@ Item {
                     onMoreActivated: page.showSection("files")
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Screen
@@ -2150,8 +2333,10 @@ Item {
                 isNew: page.newSections.indexOf("screen") >= 0
                 chipKind: page.statusOf("screen").kind
                 chipText: page.statusOf("screen").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("screen")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -2335,6 +2520,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Camera
@@ -2350,8 +2536,10 @@ Item {
                 isNew: page.newSections.indexOf("camera") >= 0
                 chipKind: page.statusOf("camera").kind
                 chipText: page.statusOf("camera").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("camera")
 
+                SettingsBody {
                 // The one section-wide blocker: apps see the webcam only through the add-on.
                 Rectangle {
                     visible: Qt.platform.os === "windows" && !Webcam.addonRegistered && DeviceList.count > 0
@@ -2363,7 +2551,8 @@ Item {
                     border.color: Theme.warning
                     Row {
                         id: bandRow
-                        x: 14
+                        anchors.left: parent.left
+                        anchors.leftMargin: 14
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width - 28
                         spacing: 10
@@ -2580,6 +2769,8 @@ Item {
                                 }
                             }
                             Rectangle {
+                                id: settingsWebcamPreview
+                                objectName: "settingsWebcamPreview"
                                 width: parent.width
                                 height: Math.round(width * 9 / 16)
                                 radius: Theme.radiusMd
@@ -2587,6 +2778,23 @@ Item {
                                 border.width: 1
                                 border.color: Theme.outlineVariant
                                 clip: true
+                                // Scrolled out of sight, it asks for no pictures. Measured
+                                // again as the page scrolls or its layout changes.
+                                readonly property bool inView: {
+                                    if (!visible || height <= 0 || contentFlickable.contentHeight <= 0)
+                                        return false
+                                    const top = mapToItem(contentFlickable.contentItem, 0, 0).y - contentFlickable.contentY
+                                    return top + height > 0 && top < contentFlickable.height
+                                }
+                                onInViewChanged: page.syncWebcamPreview()
+                                Component.onCompleted: {
+                                    page.webcamPreview = settingsWebcamPreview
+                                    page.syncWebcamPreview()
+                                }
+                                Component.onDestruction: {
+                                    if (page.webcamPreview === settingsWebcamPreview)
+                                        page.webcamPreview = null
+                                }
                                 VideoView {
                                     anchors.fill: parent
                                     stream: "webcam"
@@ -2601,6 +2809,7 @@ Item {
                     linkText: page.sectionTitle("shortcuts")
                     onActivated: page.showSection("shortcuts")
                 }
+            }
             }
 
             // ================================================================
@@ -2617,8 +2826,10 @@ Item {
                 isNew: page.newSections.indexOf("sound") >= 0
                 chipKind: page.statusOf("sound").kind
                 chipText: page.statusOf("sound").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("sound")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -2897,6 +3108,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Control
@@ -2912,8 +3124,10 @@ Item {
                 isNew: page.newSections.indexOf("control") >= 0
                 chipKind: page.statusOf("control").kind
                 chipText: page.statusOf("control").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("control")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -3042,6 +3256,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // FEATURES: Lock, unlock and wake
@@ -3057,8 +3272,10 @@ Item {
                 isNew: page.newSections.indexOf("lock_wake") >= 0
                 chipKind: page.statusOf("lock_wake").kind
                 chipText: page.statusOf("lock_wake").text
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("lock_wake")
 
+                SettingsBody {
                 FeatureDeviceCards {
                     width: parent.width
                     logic: settingsLogic
@@ -3106,6 +3323,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // APP: Appearance
@@ -3120,8 +3338,10 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("appearance")
                 isNew: page.newSections.indexOf("appearance") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("appearance")
 
+                SettingsBody {
                 Card {
                     width: parent.width
                     Column {
@@ -3224,7 +3444,7 @@ Item {
                                     if (v === "" || v === "system")
                                         Preferences.fontFamily = v
                                     else
-                                        fontSheet.show()
+                                            fontSheet.load().show()
                                 }
                             }
                         }
@@ -3367,7 +3587,8 @@ Item {
 
                                             Toggle {
                                                 anchors.verticalCenter: parent.verticalCenter
-                                                scale: 0.78
+                                                // Drawn small at its own size: a scaled one blurs.
+                                                compact: true
                                                 checked: Preferences.amoled
                                                 label: qsTr("Pure black (AMOLED)")
                                                 onToggled: (on) => Preferences.amoled = on
@@ -3572,7 +3793,8 @@ Item {
                             ListRow {
                                 id: graphiteAmoledRow
                                 visible: appearanceBottomPair.showGraphiteAmoled
-                                x: 0
+                                // Side by side, the first on the right in a right-to-left language.
+                                x: appearanceBottomPair.splitCols && LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: appearanceBottomPair.splitCols ? Math.round((parent.height - height) / 2) : 0
                                 width: appearanceBottomPair.colWidth
                                 iconPath: Icons.moon
@@ -3604,7 +3826,7 @@ Item {
                             ListRow {
                                 id: micaRow
                                 visible: appearanceBottomPair.showMica
-                                x: appearanceBottomPair.splitCols ? (parent.width - width) : 0
+                                x: appearanceBottomPair.splitCols && !LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: !appearanceBottomPair.showGraphiteAmoled
                                     ? 0
                                     : (appearanceBottomPair.splitCols
@@ -3702,6 +3924,7 @@ Item {
                     }
                 }
             }
+            }
 
             // ================================================================
             // APP: General
@@ -3715,8 +3938,10 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("general")
                 isNew: page.newSections.indexOf("general") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("general")
 
+                SettingsBody {
                 Card {
                     width: parent.width
                     Column {
@@ -3764,16 +3989,26 @@ Item {
 
                             ListRow {
                                 id: startWinRow
-                                x: 0
+                                // Side by side, the first on the right in a right-to-left language.
+                                x: startupPairRow.splitCols && LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: startupPairRow.splitCols ? Math.round((parent.height - height) / 2) : 0
                                 width: startupPairRow.colWidth
                                 iconPath: StrokeIcons.play
                                 title: Qt.platform.os === "windows" ? qsTr("Start with Windows") : qsTr("Start at login")
                                 description: qsTr("Launch in the tray when you sign in.")
                                 Toggle {
+                                    id: startSwitch
                                     label: Qt.platform.os === "windows" ? qsTr("Start with Windows") : qsTr("Start at login")
                                     checked: Preferences.startWithWindows
                                     onToggled: (on) => Preferences.startWithWindows = on
+                                    // The system refused it: the setting is back, the switch says why.
+                                    Connections {
+                                        target: Preferences
+                                        function onSwitchFailed(key, reason) {
+                                            if (key === "startWithWindows")
+                                                startSwitch.reject(reason)
+                                        }
+                                    }
                                 }
                             }
 
@@ -3796,7 +4031,7 @@ Item {
                                 id: closeChoiceRow
                                 // settings:general:on-close (the first-close question, the Island menu).
                                 objectName: "on-close"
-                                x: startupPairRow.splitCols ? (parent.width - width) : 0
+                                x: startupPairRow.splitCols && !LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: startupPairRow.splitCols
                                     ? Math.round((parent.height - height) / 2)
                                     : (startWinRow.implicitHeight + 1)
@@ -3959,8 +4194,11 @@ Item {
                                             { key: "media", label: qsTr("Media"), icon: StrokeIcons.music },
                                             { key: "notifications", label: qsTr("Alerts"), icon: StrokeIcons.bell }
                                         ].filter((t) => !page.islandInMenuBar || t.key !== "notifications")
+                                        // One target per chip: a click anywhere, Space or
+                                        // Enter flips it; the switch in it only shows it.
                                         delegate: Rectangle {
                                             id: trigChip
+                                            objectName: "triggerChip:" + modelData.key
                                             required property var modelData
                                             readonly property bool active: {
                                                 if (modelData.key === "calls") return Preferences.nectarIslandCalls
@@ -3974,14 +4212,31 @@ Item {
                                                 else if (modelData.key === "media") Preferences.nectarIslandMedia = nextVal
                                                 else Preferences.nectarIslandNotifications = nextVal
                                             }
+                                            // What it shows: the switch's state, which moves on the click.
+                                            readonly property bool shownOn: trigSwitch.shownOn
                                             height: 30
                                             width: trigChipRow.implicitWidth + 16
                                             radius: 15
-                                            color: active
+                                            color: shownOn
                                                 ? (Theme.glass ? Qt.rgba(Theme.primary.r, Theme.primary.g, Theme.primary.b, 0.16) : Theme.secondaryContainer)
                                                 : (Theme.glass ? Theme.tileColor : Theme.surfaceContainerHigh)
-                                            border.width: 1
-                                            border.color: active ? Theme.primary : Theme.cardBorder
+                                            border.width: Theme.focusVisible(trigChip) ? 2 : 1
+                                            border.color: shownOn || Theme.focusVisible(trigChip) ? Theme.primary : Theme.cardBorder
+                                            activeFocusOnTab: true
+
+                                            Accessible.role: Accessible.CheckBox
+                                            Accessible.name: modelData.label
+                                            Accessible.checkable: true
+                                            Accessible.checked: shownOn
+                                            Accessible.onToggleAction: trigSwitch.flip()
+                                            Accessible.onPressAction: trigSwitch.flip()
+                                            Keys.onPressed: (event) => {
+                                                if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                                    event.accepted = true
+                                                    if (!event.isAutoRepeat)
+                                                        trigSwitch.flip()
+                                                }
+                                            }
 
                                             Behavior on color { ColorAnimation { duration: 150 } }
                                             Behavior on border.color { ColorAnimation { duration: 150 } }
@@ -3996,7 +4251,7 @@ Item {
                                                     width: 13; height: 13
                                                     stroke: 1.9
                                                     path: trigChip.modelData.icon
-                                                    color: trigChip.active ? Theme.primary : Theme.surfaceContentVariant
+                                                    color: trigChip.shownOn ? Theme.primary : Theme.surfaceContentVariant
                                                 }
 
                                                 Txt {
@@ -4004,20 +4259,24 @@ Item {
                                                     role: "caption"
                                                     weight: 600
                                                     text: trigChip.modelData.label
-                                                    color: trigChip.active ? Theme.surfaceContent : Theme.surfaceContentVariant
+                                                    color: trigChip.shownOn ? Theme.surfaceContent : Theme.surfaceContentVariant
                                                 }
 
                                                 Toggle {
+                                                    id: trigSwitch
+                                                    objectName: "triggerSwitch:" + trigChip.modelData.key
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    scale: 0.72
+                                                    // Drawn small at its own size: a scaled one blurs.
+                                                    compact: true
+                                                    interactive: false
                                                     checked: trigChip.active
                                                     label: trigChip.modelData.label
                                                     onToggled: (on) => trigChip.toggleTrigger(on)
                                                 }
                                             }
 
-                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                            TapHandler { onTapped: trigChip.toggleTrigger(!trigChip.active) }
+                                            HoverHandler { cursorShape: Theme.controlCursor }
+                                            TapHandler { onTapped: trigSwitch.flip() }
                                         }
                                     }
                                 }
@@ -4150,10 +4409,11 @@ Item {
                     width: parent.width
                     padding: 8
                     QuitRow {
-                        id: quitFooter
+                            objectName: "quitFooter"
                         width: parent.width
                     }
                 }
+            }
             }
 
             // ================================================================
@@ -4168,8 +4428,10 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("shortcuts")
                 isNew: page.newSections.indexOf("shortcuts") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("shortcuts")
 
+                SettingsBody {
                 Card {
                     width: parent.width
                     Column {
@@ -4187,7 +4449,8 @@ Item {
 
                             ListRow {
                                 id: paletteShortcutRow
-                                x: 0
+                                // Side by side, the first on the right in a right-to-left language.
+                                x: shortcutsPairRow1.splitCols && LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: shortcutsPairRow1.splitCols ? Math.round((parent.height - height) / 2) : 0
                                 width: shortcutsPairRow1.colWidth
                                 iconPath: StrokeIcons.search
@@ -4262,7 +4525,7 @@ Item {
 
                             ListRow {
                                 id: shelfShortcutRow
-                                x: shortcutsPairRow1.splitCols ? (parent.width - width) : 0
+                                x: shortcutsPairRow1.splitCols && !LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: shortcutsPairRow1.splitCols
                                     ? Math.round((parent.height - height) / 2)
                                     : (paletteShortcutRow.implicitHeight + 1)
@@ -4337,7 +4600,8 @@ Item {
 
                             ListRow {
                                 id: photoShortcutRow
-                                x: 0
+                                // Side by side, the first on the right in a right-to-left language.
+                                x: shortcutsPairRow2.splitCols && LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: shortcutsPairRow2.splitCols ? Math.round((parent.height - height) / 2) : 0
                                 width: shortcutsPairRow2.colWidth
                                 iconPath: StrokeIcons.camera
@@ -4412,7 +4676,7 @@ Item {
 
                             ListRow {
                                 id: scanShortcutRow
-                                x: shortcutsPairRow2.splitCols ? (parent.width - width) : 0
+                                x: shortcutsPairRow2.splitCols && !LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: shortcutsPairRow2.splitCols
                                     ? Math.round((parent.height - height) / 2)
                                     : (photoShortcutRow.implicitHeight + 1)
@@ -4585,18 +4849,19 @@ Item {
                             }
                         }
                         Repeater {
-                            model: { try { return JSON.parse(Preferences.automationRulesJson || "[]") } catch (e) { return [] } }
+                            model: page.automationRuleCount
                             delegate: Column {
                                 id: autoRuleDelegate
-                                required property var modelData
+                                required property int index
+                                readonly property var rule: page.automationRules[index] || ({})
                                 width: parent.width
                                 Divider { width: parent.width }
                                 ListRow {
                                     width: parent.width
                                     iconPath: Icons.bolt
-                                    title: page.formatTrigger(autoRuleDelegate.modelData.trigger) + " → " + page.formatAction(autoRuleDelegate.modelData.actionKind)
-                                    description: autoRuleDelegate.modelData.actionArg && autoRuleDelegate.modelData.actionArg.length > 0
-                                        ? autoRuleDelegate.modelData.actionArg
+                                    title: page.formatTrigger(autoRuleDelegate.rule.trigger) + " → " + page.formatAction(autoRuleDelegate.rule.actionKind)
+                                    description: autoRuleDelegate.rule.actionArg && autoRuleDelegate.rule.actionArg.length > 0
+                                        ? autoRuleDelegate.rule.actionArg
                                         : ""
                                     Row {
                                         spacing: 8
@@ -4606,13 +4871,14 @@ Item {
                                             size: "sm"
                                             iconPath: Icons.trash
                                             text: qsTr("Remove")
-                                            onClicked: Preferences.removeAutomationRule(autoRuleDelegate.modelData.id)
+                                            onClicked: Preferences.removeAutomationRule(autoRuleDelegate.rule.id)
                                         }
                                         Toggle {
+                                            objectName: "automationRuleToggle:" + autoRuleDelegate.rule.id
                                             anchors.verticalCenter: parent.verticalCenter
-                                            label: autoRuleDelegate.modelData.trigger
-                                            checked: Boolean(autoRuleDelegate.modelData.enabled)
-                                            onToggled: (on) => Preferences.setAutomationRuleEnabled(autoRuleDelegate.modelData.id, on)
+                                            label: autoRuleDelegate.rule.trigger
+                                            checked: Boolean(autoRuleDelegate.rule.enabled)
+                                            onToggled: (on) => Preferences.setAutomationRuleEnabled(autoRuleDelegate.rule.id, on)
                                         }
                                     }
                                 }
@@ -4620,6 +4886,7 @@ Item {
                         }
                     }
                 }
+            }
             }
 
             // ================================================================
@@ -4634,6 +4901,7 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("agents")
                 isNew: page.newSections.indexOf("agents") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("agents")
 
                 AgentsSection {
@@ -4653,6 +4921,7 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("storage")
                 isNew: page.newSections.indexOf("storage") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("storage")
 
                 Card {
@@ -4703,7 +4972,8 @@ Item {
 
                             ListRow {
                                 id: clipHistRow
-                                x: 0
+                                // Side by side, the first on the right in a right-to-left language.
+                                x: historyPairRow.splitCols && LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: historyPairRow.splitCols ? Math.round((parent.height - height) / 2) : 0
                                 width: historyPairRow.colWidth
                                 iconPath: StrokeIcons.clipboard
@@ -4721,7 +4991,7 @@ Item {
                                         variant: "text"
                                         size: "sm"
                                         text: qsTr("Clear")
-                                        onClicked: clearOneSheet.ask(
+                                        onClicked: clearOneSheet.load().ask(
                                             qsTr("Clear clipboard history?"),
                                             qsTr("Deletes the clips kept on this PC. What's on the clipboard now stays."),
                                             () => {
@@ -4758,7 +5028,7 @@ Item {
 
                             ListRow {
                                 id: notifHistRow
-                                x: historyPairRow.splitCols ? (parent.width - width) : 0
+                                x: historyPairRow.splitCols && !LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: historyPairRow.splitCols
                                     ? Math.round((parent.height - height) / 2)
                                     : (clipHistRow.implicitHeight + 1)
@@ -4779,7 +5049,7 @@ Item {
                                         variant: "text"
                                         size: "sm"
                                         text: qsTr("Clear")
-                                        onClicked: clearOneSheet.ask(
+                                        onClicked: clearOneSheet.load().ask(
                                             qsTr("Clear notification history?"),
                                             qsTr("Deletes the notifications kept after they went away. Ones still showing stay."),
                                             () => AppController.clearNotificationHistory())
@@ -4842,7 +5112,7 @@ Item {
                                     variant: "text"
                                     size: "sm"
                                     text: qsTr("Clear")
-                                    onClicked: clearOneSheet.ask(
+                                    onClicked: clearOneSheet.load().ask(
                                         qsTr("Clear the Timeline?"),
                                         qsTr("Deletes the Timeline's entries on this PC. Files stay where they were saved."),
                                         () => {
@@ -4871,6 +5141,25 @@ Item {
                                         AppController.refreshDataRetention()
                                     }
                                 }
+                            }
+                        }
+                        Divider { width: parent.width }
+                        // Chat notes' own age limit (#1195).
+                        ListRow {
+                            width: parent.width
+                            objectName: "chatRetention"
+                            iconPath: StrokeIcons.messages
+                            title: qsTr("Delete chat notes after")
+                            description: qsTr("Notes in chats on this PC. The Timeline's limit still applies, and your other devices keep their copies.")
+                            Segmented {
+                                options: [
+                                    { value: "0", label: qsTr("Off") },
+                                    { value: "1", label: qsTr("1 day") },
+                                    { value: "7", label: qsTr("1 week") },
+                                    { value: "30", label: qsTr("30 days") }
+                                ]
+                                value: String(Preferences.chatRetentionDays)
+                                onPicked: (days) => page.pickChatRetention(days)
                             }
                         }
                         Divider { width: parent.width }
@@ -4918,7 +5207,8 @@ Item {
 
                             ListRow {
                                 id: photoCacheRow
-                                x: 0
+                                // Side by side, the first on the right in a right-to-left language.
+                                x: cachePairRow.splitCols && LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: cachePairRow.splitCols ? Math.round((parent.height - height) / 2) : 0
                                 width: cachePairRow.colWidth
                                 iconPath: Icons.photo
@@ -4954,7 +5244,7 @@ Item {
 
                             ListRow {
                                 id: transferHistRow
-                                x: cachePairRow.splitCols ? (parent.width - width) : 0
+                                x: cachePairRow.splitCols && !LayoutMirroring.enabled ? (parent.width - width) : 0
                                 y: cachePairRow.splitCols
                                     ? Math.round((parent.height - height) / 2)
                                     : (photoCacheRow.implicitHeight + 1)
@@ -4970,7 +5260,7 @@ Item {
                                     size: "sm"
                                     visible: Number(page.retentionSummary.receivedFileRecords || 0) > 0
                                     text: qsTr("Clear")
-                                    onClicked: clearOneSheet.ask(
+                                    onClicked: clearOneSheet.load().ask(
                                         qsTr("Clear transfer history?"),
                                         qsTr("Deletes the list of past transfers. The files stay where they were saved."),
                                         () => AppController.clearReceivedFileHistory())
@@ -5022,6 +5312,7 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("connection")
                 isNew: page.newSections.indexOf("connection") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("connection")
 
                 Card {
@@ -5096,9 +5387,10 @@ Item {
                                 size: "sm"
                                 text: Preferences.networkInterface || qsTr("System default")
                                 onClicked: {
-                                    networkInterfaceSheet.options = JSON.parse(AppController.networkInterfaces())
-                                    networkInterfaceSheet.failed = false
-                                    networkInterfaceSheet.open()
+                                    const sheet = networkInterfaceSheet.load()
+                                    sheet.options = JSON.parse(AppController.networkInterfaces())
+                                    sheet.failed = false
+                                    sheet.open()
                                 }
                             }
                         }
@@ -5201,7 +5493,7 @@ Item {
                                 variant: "outline"
                                 size: "sm"
                                 text: qsTr("View")
-                                onClicked: logSheet.show()
+                                onClicked: logSheet.load().show()
                             }
                         }
                     }
@@ -5220,6 +5512,7 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("updates")
                 isNew: page.newSections.indexOf("updates") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("updates")
 
                 Card {
@@ -5354,8 +5647,10 @@ Item {
                 onePage: page.onePage
                 shown: page.sectionShown("help")
                 isNew: page.newSections.indexOf("help") >= 0
+                prefetch: page.buildRest
                 onToggled: page.toggleSection("help")
 
+                SettingsBody {
                 Card {
                     width: parent.width
                     Column {
@@ -5494,6 +5789,7 @@ Item {
             }
         }
     }
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -5589,12 +5885,14 @@ Item {
         id: offerDelay
         interval: 700
         onTriggered: {
-            if (page.active && Preferences.settingsLayoutOffer && !layoutOffer.opened)
+            if (page.active && Preferences.settingsLayoutOffer && !(layoutOffer.item && layoutOffer.item.opened))
                 layoutOffer.open()
         }
     }
-    Sheet {
+    OnDemand {
         id: layoutOffer
+        Sheet {
+            id: sheet
         cardWidth: 420
         onDismissed: Preferences.answerSettingsLayoutOffer(false)
         Column {
@@ -5621,15 +5919,16 @@ Item {
                     text: qsTr("Not now")
                     onClicked: {
                         Preferences.answerSettingsLayoutOffer(false)
-                        layoutOffer.close()
+                            sheet.close()
                     }
                 }
                 Button {
                     text: qsTr("Try")
                     onClicked: {
                         Preferences.answerSettingsLayoutOffer(true)
-                        layoutOffer.close()
-                        Qt.callLater(() => page.showSection("appearance", settingsLayoutRow))
+                            sheet.close()
+                            Qt.callLater(() => page.showSection("appearance", page.findRow("appearance", "settings-layout")))
+                        }
                     }
                 }
             }
@@ -5637,8 +5936,10 @@ Item {
     }
 
     // Synced folders: which phone folder, where on this PC, and which way.
-    Sheet {
+    OnDemand {
         id: folderSyncSheet
+        Sheet {
+            id: sheet
         property string phoneId
         // Editing this rule, or adding when empty (#491).
         property string editId: ""
@@ -5715,7 +6016,7 @@ Item {
             spacing: 12
             Txt {
                 width: parent.width
-                text: folderSyncSheet.editId.length > 0 ? qsTr("Edit synced folder") : qsTr("Sync folders")
+                    text: sheet.editId.length > 0 ? qsTr("Edit synced folder") : qsTr("Sync folders")
                 role: "headline"
                 wrapMode: Text.WordWrap
             }
@@ -5732,13 +6033,13 @@ Item {
                 width: parent.width
                 spacing: 6
                 Repeater {
-                    model: folderSyncSheet.common
+                        model: sheet.common
                     delegate: Chip {
                         required property string modelData
                         text: modelData
                         interactive: true
-                        selected: folderSyncSheet.picked.indexOf(modelData) >= 0
-                        onClicked: folderSyncSheet.togglePhoneFolder(modelData)
+                            selected: sheet.picked.indexOf(modelData) >= 0
+                            onClicked: sheet.togglePhoneFolder(modelData)
                     }
                 }
             }
@@ -5763,10 +6064,10 @@ Item {
                     Accessible.role: Accessible.EditableText
                     Accessible.name: qsTr("Another folder on the phone")
                     onTextEdited: {
-                        folderSyncSheet.typed = text
+                            sheet.typed = text
                         // Editing has one folder: what's typed replaces the chip.
-                        if (folderSyncSheet.editId.length > 0 && text.trim().length > 0)
-                            folderSyncSheet.picked = []
+                            if (sheet.editId.length > 0 && text.trim().length > 0)
+                                sheet.picked = []
                     }
                     Txt {
                         anchors.verticalCenter: parent.verticalCenter
@@ -5785,11 +6086,11 @@ Item {
                 Txt {
                     width: parent.width - choosePcFolder.width - 8
                     anchors.verticalCenter: parent.verticalCenter
-                    text: folderSyncSheet.pcBase.length > 0 ? folderSyncSheet.pcBase : qsTr("A folder of its own for each, in Pictures, Music, Videos or Documents")
+                        text: sheet.pcBase.length > 0 ? sheet.pcBase : qsTr("A folder of its own for each, in Pictures, Music, Videos or Documents")
                     elide: Text.ElideMiddle
-                    wrapMode: folderSyncSheet.pcBase.length > 0 ? Text.NoWrap : Text.WordWrap
+                        wrapMode: sheet.pcBase.length > 0 ? Text.NoWrap : Text.WordWrap
                     role: "body"
-                    muted: folderSyncSheet.pcBase.length === 0
+                        muted: sheet.pcBase.length === 0
                 }
                 Button {
                     id: choosePcFolder
@@ -5801,30 +6102,30 @@ Item {
             }
             ListRow {
                 width: parent.width
-                visible: folderSyncSheet.pcBase.length > 0
+                    visible: sheet.pcBase.length > 0
                 title: qsTr("Keep each folder's name")
                 description: qsTr("Each phone folder goes into a folder of its own name in the one you chose, instead of straight into it.")
                 Toggle {
                     label: qsTr("Keep each folder's name")
-                    checked: folderSyncSheet.keepNames
-                    onToggled: (on) => folderSyncSheet.keepNames = on
+                        checked: sheet.keepNames
+                        onToggled: (on) => sheet.keepNames = on
                 }
             }
             // Where each goes, when there's more than one or a name is added.
             Column {
                 width: parent.width
                 spacing: 2
-                visible: folderSyncSheet.phoneFolders.length > 1
-                    || (folderSyncSheet.pcBase.length > 0 && folderSyncSheet.keepNames)
+                    visible: sheet.phoneFolders.length > 1
+                        || (sheet.pcBase.length > 0 && sheet.keepNames)
                 Repeater {
-                    model: folderSyncSheet.phoneFolders
+                        model: sheet.phoneFolders
                     delegate: Txt {
                         required property string modelData
                         width: parent.width
                         role: "caption"
                         muted: true
                         elide: Text.ElideMiddle
-                        text: modelData + "  →  " + folderSyncSheet.pcFolderFor(modelData)
+                            text: modelData + "  →  " + sheet.pcFolderFor(modelData)
                     }
                 }
             }
@@ -5835,46 +6136,45 @@ Item {
                     { value: "one_way_pc_to_phone", label: qsTr("PC to phone") },
                     { value: "two_way", label: qsTr("Both ways") }
                 ]
-                value: folderSyncSheet.mode
-                onPicked: (v) => folderSyncSheet.mode = v
+                    value: sheet.mode
+                    onPicked: (v) => sheet.mode = v
             }
             Txt {
                 width: parent.width
                 wrapMode: Text.WordWrap
                 role: "body"
                 muted: true
-                text: folderSyncSheet.mode === "one_way_pc_to_phone"
+                    text: sheet.mode === "one_way_pc_to_phone"
                     ? qsTr("New and changed files on the PC are copied to the phone. Nothing on the phone comes to the PC, and nothing is deleted.")
-                    : folderSyncSheet.mode === "two_way"
+                        : sheet.mode === "two_way"
                     ? qsTr("Changes on either side are copied to the other. When a file changed on both, both versions are kept.")
                     : qsTr("New and changed files on the phone are copied to the PC. Nothing on the PC goes to the phone.")
             }
 
             ListRow {
                 width: parent.width
-                visible: folderSyncSheet.mode !== "one_way_pc_to_phone"
-                title: folderSyncSheet.mode === "two_way" ? qsTr("Also remove deleted files") : qsTr("Also remove from the PC")
-                description: folderSyncSheet.mode === "two_way"
+                    visible: sheet.mode !== "one_way_pc_to_phone"
+                    title: sheet.mode === "two_way" ? qsTr("Also remove deleted files") : qsTr("Also remove from the PC")
+                    description: sheet.mode === "two_way"
                     ? qsTr("A synced file you delete on one side leaves the other. On the PC it goes to the Recycle Bin. On the phone, photos and videos go to its trash where Android has one, and other files are gone for good.")
                     : qsTr("A synced file you delete on the phone goes to the PC's Recycle Bin.")
                 Toggle {
-                    label: folderSyncSheet.mode === "two_way" ? qsTr("Also remove deleted files") : qsTr("Also remove from the PC")
-                    checked: folderSyncSheet.removeDeleted
-                    onToggled: (on) => folderSyncSheet.removeDeleted = on
+                        label: sheet.mode === "two_way" ? qsTr("Also remove deleted files") : qsTr("Also remove from the PC")
+                        checked: sheet.removeDeleted
+                        onToggled: (on) => sheet.removeDeleted = on
                 }
             }
 
             Row {
                 anchors.right: parent.right
                 spacing: 10
-                Button { variant: "text"; text: qsTr("Cancel"); onClicked: folderSyncSheet.close() }
+                    Button { variant: "text"; text: qsTr("Cancel"); onClicked: sheet.close() }
                 Button {
-                    text: folderSyncSheet.editId.length > 0 ? qsTr("Save")
-                        : folderSyncSheet.phoneFolders.length > 1 ? qsTr("Add %1 folders").arg(folderSyncSheet.phoneFolders.length)
+                        text: sheet.editId.length > 0 ? qsTr("Save")
+                            : sheet.phoneFolders.length > 1 ? qsTr("Add %1 folders").arg(sheet.phoneFolders.length)
                         : qsTr("Add")
-                    enabled: folderSyncSheet.ready
+                        enabled: sheet.ready
                     onClicked: {
-                        const sheet = folderSyncSheet
                         if (sheet.editId.length > 0) {
                             const folder = sheet.phoneFolders[0]
                             Preferences.updateFolderSyncRule(sheet.editId, folder, sheet.pcFolderFor(folder),
@@ -5890,9 +6190,12 @@ Item {
             }
         }
     }
+    }
 
-    Sheet {
+    OnDemand {
         id: networkInterfaceSheet
+        Sheet {
+            id: sheet
         property var options: []
         property bool failed: false
         cardWidth: 420
@@ -5902,7 +6205,7 @@ Item {
             spacing: 10
             Txt { role: "headline"; text: qsTr("Network interface") }
             Repeater {
-                model: [{ name: "", direct: false }].concat(networkInterfaceSheet.options)
+                    model: [{ name: "", direct: false }].concat(sheet.options)
                 delegate: Button {
                     required property var modelData
                     width: parent.width
@@ -5911,16 +6214,16 @@ Item {
                     variant: modelData.name === Preferences.networkInterface ? "tonal" : "text"
                     onClicked: {
                         if (modelData.name === Preferences.networkInterface) {
-                            networkInterfaceSheet.close()
+                                sheet.close()
                             return
                         }
                         const result = AppController.selectRelayInterface(modelData.name)
                         if (result === "failed") {
-                            networkInterfaceSheet.failed = true
+                                sheet.failed = true
                             return
                         }
                         Preferences.networkInterface = modelData.name
-                        networkInterfaceSheet.close()
+                            sheet.close()
                         if (result === "applied")
                             relaySheet.open()
                     }
@@ -5929,10 +6232,11 @@ Item {
             Txt {
                 width: parent.width
                 wrapMode: Text.Wrap
-                visible: networkInterfaceSheet.failed
+                    visible: sheet.failed
                 text: qsTr("Could not use this network interface.")
             }
-            Button { variant: "text"; text: qsTr("Close"); onClicked: networkInterfaceSheet.close() }
+                Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
+            }
         }
     }
 
@@ -5950,8 +6254,10 @@ Item {
 
     TrayActionSheet { id: trayActionSheet }
 
-    Sheet {
+    OnDemand {
         id: hotspotSheet
+        Sheet {
+            id: sheet
         property string deviceId
         property var row: null
         property var networks: []
@@ -5966,33 +6272,36 @@ Item {
                 role: "body"
                 muted: true
                 text: Qt.platform.os === "linux"
-                    ? (hotspotSheet.networks.length > 0
+                        ? (sheet.networks.length > 0
                         ? qsTr("Wi-Fi networks this PC has joined before. Your system keeps their passwords; NectarLink never sees them.")
                         : qsTr("This PC hasn't saved any Wi-Fi networks yet. Join the phone's hotspot once from your system Wi-Fi list first."))
-                    : (hotspotSheet.networks.length > 0
+                        : (sheet.networks.length > 0
                         ? qsTr("Wi-Fi networks this PC has joined before. Windows keeps their passwords; NectarLink never sees them.")
                         : qsTr("This PC hasn't saved any Wi-Fi networks yet. Join the phone's hotspot once from Windows' Wi-Fi list first."))
             }
             // A PC can have saved dozens of networks: the list scrolls.
             ListView {
+                id: hotspotNetworkList
                 width: parent.width
                 height: Math.min(contentHeight, 320)
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 spacing: 4
-                model: hotspotSheet.networks
+                model: sheet.networks
+                // On the list: the Column would place a sibling as a row of its own.
+                ScrollRail { flick: hotspotNetworkList; parent: hotspotNetworkList }
                 delegate: Button {
                     required property var modelData
                     width: ListView.view.width
-                    readonly property bool chosen: hotspotSheet.row !== null && hotspotSheet.row.network === modelData
+                        readonly property bool chosen: sheet.row !== null && sheet.row.network === modelData
                     variant: chosen ? "tonal" : "text"
                     iconPath: chosen ? Icons.check : Icons.wifi
                     text: modelData
                     onClicked: {
-                        AppController.setHotspotNetwork(hotspotSheet.deviceId, modelData)
-                        if (hotspotSheet.row !== null)
-                            hotspotSheet.row.network = modelData
-                        hotspotSheet.close()
+                            AppController.setHotspotNetwork(sheet.deviceId, modelData)
+                            if (sheet.row !== null)
+                                sheet.row.network = modelData
+                            sheet.close()
                     }
                 }
             }
@@ -6002,21 +6311,24 @@ Item {
                 Button {
                     variant: "text"
                     text: qsTr("Don't join")
-                    visible: hotspotSheet.row !== null && hotspotSheet.row.network.length > 0
+                        visible: sheet.row !== null && sheet.row.network.length > 0
                     onClicked: {
-                        AppController.setHotspotNetwork(hotspotSheet.deviceId, "")
-                        if (hotspotSheet.row !== null)
-                            hotspotSheet.row.network = ""
-                        hotspotSheet.close()
+                            AppController.setHotspotNetwork(sheet.deviceId, "")
+                            if (sheet.row !== null)
+                                sheet.row.network = ""
+                            sheet.close()
                     }
                 }
-                Button { variant: "text"; text: qsTr("Close"); onClicked: hotspotSheet.close() }
+                    Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
+                }
             }
         }
     }
 
-    Sheet {
+    OnDemand {
         id: languageSheet
+        Sheet {
+            id: sheet
         cardWidth: 400
         Column {
             width: parent.width
@@ -6032,21 +6344,24 @@ Item {
                     text: modelData.name
                     onClicked: {
                         Preferences.language = modelData.code
-                        languageSheet.close()
+                            sheet.close()
                     }
                 }
             }
             Row {
                 anchors.right: parent.right
-                Button { variant: "text"; text: qsTr("Close"); onClicked: languageSheet.close() }
+                    Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
+                }
             }
         }
     }
 
     // #733: every installed font with the letters for the app's language,
     // each name drawn in its own font. Listed when it opens, not at start.
-    Sheet {
+    OnDemand {
         id: fontSheet
+        Sheet {
+            id: sheet
         cardWidth: 440
         property var families: []
         property string query: ""
@@ -6119,14 +6434,14 @@ Item {
                     clip: true
                     Accessible.name: qsTr("Search fonts")
                     onTextChanged: {
-                        fontSheet.query = text
-                        fontList.currentIndex = fontSheet.shown.length > 0 ? 0 : -1
+                            sheet.query = text
+                            fontList.currentIndex = sheet.shown.length > 0 ? 0 : -1
                         fontList.positionViewAtBeginning()
                     }
                     Keys.onDownPressed: fontList.incrementCurrentIndex()
                     Keys.onUpPressed: fontList.decrementCurrentIndex()
-                    Keys.onReturnPressed: fontSheet.pick(fontSheet.shown[Math.max(0, fontList.currentIndex)])
-                    Keys.onEnterPressed: fontSheet.pick(fontSheet.shown[Math.max(0, fontList.currentIndex)])
+                        Keys.onReturnPressed: sheet.pick(sheet.shown[Math.max(0, fontList.currentIndex)])
+                        Keys.onEnterPressed: sheet.pick(sheet.shown[Math.max(0, fontList.currentIndex)])
                     Txt {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: Theme.hintShown(fontSearch)
@@ -6141,14 +6456,14 @@ Item {
             Item {
                 width: parent.width
                 height: fontList.height
-                visible: fontSheet.shown.length > 0
+                    visible: sheet.shown.length > 0
                 ListView {
                     id: fontList
                     width: parent.width
                     height: Math.min(360, Math.max(48, contentHeight))
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
-                    model: fontSheet.shown
+                        model: sheet.shown
                     currentIndex: -1
                     keyNavigationEnabled: false
                     Accessible.role: Accessible.List
@@ -6166,7 +6481,7 @@ Item {
                         Accessible.role: Accessible.ListItem
                         Accessible.name: modelData
                         Accessible.selected: picked
-                        Accessible.onPressAction: fontSheet.pick(modelData)
+                            Accessible.onPressAction: sheet.pick(modelData)
                         StrokeIcon {
                             id: fontCheck
                             anchors.left: parent.left
@@ -6190,14 +6505,14 @@ Item {
                             text: fontItem.modelData
                         }
                         HoverHandler { id: fontHover; cursorShape: Qt.PointingHandCursor }
-                        TapHandler { onTapped: fontSheet.pick(fontItem.modelData) }
+                            TapHandler { onTapped: sheet.pick(fontItem.modelData) }
                     }
                 }
                 ScrollRail { flick: fontList; inset: 2 }
             }
             Txt {
                 width: parent.width
-                visible: fontSheet.families.length > 0 && fontSheet.shown.length === 0
+                    visible: sheet.families.length > 0 && sheet.shown.length === 0
                 role: "body"
                 muted: true
                 wrapMode: Text.WordWrap
@@ -6208,17 +6523,20 @@ Item {
                 role: "bodySmall"
                 muted: true
                 wrapMode: Text.WordWrap
-                text: qsTr("Only fonts with the letters for %1 are listed.").arg(fontSheet.languageName)
+                    text: qsTr("Only fonts with the letters for %1 are listed.").arg(sheet.languageName)
             }
             Row {
                 anchors.right: parent.right
-                Button { variant: "text"; text: qsTr("Close"); onClicked: fontSheet.close() }
+                    Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
+                }
             }
         }
     }
 
-    Sheet {
+    OnDemand {
         id: logSheet
+        Sheet {
+            id: sheet
         cardWidth: 820
 
         property string text: ""
@@ -6234,13 +6552,13 @@ Item {
             interval: 2000
             repeat: true
             // Window is read off the sheet: attached to a Timer, it has no window.
-            running: logSheet.opened && logSheet.visible && logSheet.live
-                && logSheet.Window.window !== null
-                && logSheet.Window.window.visible
-                && logSheet.Window.window.visibility !== Window.Hidden
-                && logSheet.Window.window.visibility !== Window.Minimized
-            onRunningChanged: if (running) logSheet.refresh()
-            onTriggered: logSheet.refresh()
+                running: sheet.opened && sheet.visible && sheet.live
+                    && sheet.Window.window !== null
+                    && sheet.Window.window.visible
+                    && sheet.Window.window.visibility !== Window.Hidden
+                    && sheet.Window.window.visibility !== Window.Minimized
+                onRunningChanged: if (running) sheet.refresh()
+                onTriggered: sheet.refresh()
         }
 
         Column {
@@ -6272,7 +6590,7 @@ Item {
                         selectedTextColor: Theme.primaryContainerContent
                         clip: true
                         Accessible.name: qsTr("Show only lines with")
-                        onTextChanged: logSheet.refresh()
+                            onTextChanged: sheet.refresh()
                         Txt {
                             anchors.verticalCenter: parent.verticalCenter
                             visible: Theme.hintShown(logFilter)
@@ -6286,8 +6604,8 @@ Item {
                     id: liveLog
                     anchors.verticalCenter: parent.verticalCenter
                     label: qsTr("Live")
-                    checked: logSheet.live
-                    onToggled: (on) => logSheet.live = on
+                        checked: sheet.live
+                        onToggled: (on) => sheet.live = on
                 }
             }
             Flickable {
@@ -6298,16 +6616,19 @@ Item {
                 contentWidth: logText.width
                 contentHeight: logText.height
                 boundsBehavior: Flickable.StopAtBounds
-                // Stays at the end while new lines come in, unless scrolled up.
+                // Stays at the end while new lines come in, unless scrolled up,
+                // by dragging, the wheel or the scrollbar.
                 property bool atEnd: true
-                onMovementEnded: atEnd = contentY + height >= contentHeight - 8
+                onContentYChanged: atEnd = contentY + height >= contentHeight - 8
                 onContentHeightChanged: if (atEnd) contentY = Math.max(0, contentHeight - height)
+                // On the view: the Column would place a sibling as a row of its own.
+                ScrollRail { flick: logFlick; parent: logFlick }
                 TextEdit {
                     id: logText
                     readOnly: true
                     selectByMouse: true
                     wrapMode: TextEdit.NoWrap
-                    text: logSheet.text.length > 0 ? logSheet.text : qsTr("Nothing logged that matches.")
+                        text: sheet.text.length > 0 ? sheet.text : qsTr("Nothing logged that matches.")
                     font.family: Theme.fontMono
                     font.pixelSize: Theme.textPx(12)
                     renderType: Theme.textRenderType
@@ -6329,22 +6650,27 @@ Item {
                     variant: "tonal"
                     iconPath: Icons.copy
                     text: qsTr("Copy")
-                    onClicked: AppController.copyText(logSheet.text)
+                        onClicked: AppController.copyText(sheet.text)
+                    }
+                    Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
                 }
-                Button { variant: "text"; text: qsTr("Close"); onClicked: logSheet.close() }
             }
         }
     }
 
-    Sheet {
+    OnDemand {
         id: callMicSheet
+        Sheet {
+            id: sheet
+            // This PC's microphones, as the Calls section's row lists them.
+            readonly property var mics: { try { return JSON.parse(PhoneCall.callMics) } catch (e) { return [] } }
         cardWidth: 440
         Column {
             width: parent.width
             spacing: 12
             Txt { width: parent.width; text: qsTr("Talk on calls through"); role: "headline"; wrapMode: Text.WordWrap }
             Repeater {
-                model: callMicRow.mics
+                    model: sheet.mics
                 delegate: Button {
                     required property var modelData
                     width: parent.width
@@ -6353,12 +6679,12 @@ Item {
                     text: modelData.name
                     onClicked: {
                         PhoneCall.chooseCallMic(modelData.id)
-                        callMicSheet.close()
+                            sheet.close()
                     }
                 }
             }
             Txt {
-                visible: callMicRow.mics.length === 0
+                    visible: sheet.mics.length === 0
                 width: parent.width
                 muted: true
                 text: qsTr("No microphone found on this PC.")
@@ -6366,33 +6692,39 @@ Item {
             }
             Row {
                 anchors.right: parent.right
-                Button { variant: "text"; text: qsTr("Close"); onClicked: callMicSheet.close() }
+                    Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
+                }
             }
         }
     }
 
-    Sheet {
+    OnDemand {
         id: callAudioTestSheet
+        Sheet {
+            id: sheet
         cardWidth: 520
         Column {
             width: parent.width
             spacing: 12
             Loader {
                 width: parent.width
-                active: callAudioTestSheet.opened || callAudioTestSheet.visible
+                    active: sheet.opened || sheet.visible
                 sourceComponent: Component {
                     CallAudioTestCard { width: parent ? parent.width : 0 }
                 }
             }
             Row {
                 anchors.right: parent.right
-                Button { variant: "text"; text: qsTr("Close"); onClicked: callAudioTestSheet.close() }
+                    Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
+                }
             }
         }
     }
 
-    Sheet {
+    OnDemand {
         id: micOutputSheet
+        Sheet {
+            id: sheet
         cardWidth: 440
         Column {
             width: parent.width
@@ -6408,26 +6740,29 @@ Item {
                     text: modelData.name
                     onClicked: {
                         PhoneMic.chooseOutput(modelData.id)
-                        micOutputSheet.close()
+                            sheet.close()
                     }
                 }
             }
             Row {
                 anchors.right: parent.right
-                Button { variant: "text"; text: qsTr("Close"); onClicked: micOutputSheet.close() }
+                    Button { variant: "text"; text: qsTr("Close"); onClicked: sheet.close() }
+                }
             }
         }
     }
 
-    Sheet {
+    OnDemand {
         id: unpairSheet
+        Sheet {
+            id: sheet
         property string deviceId
         property string deviceName
         cardWidth: 400
         Column {
             width: parent.width
             spacing: 16
-            Txt { width: parent.width; text: qsTr("Unpair %1?").arg(unpairSheet.deviceName); role: "headline"; wrapMode: Text.WordWrap }
+                Txt { width: parent.width; text: qsTr("Unpair %1?").arg(sheet.deviceName); role: "headline"; wrapMode: Text.WordWrap }
             Txt {
                 width: parent.width
                 wrapMode: Text.WordWrap
@@ -6438,12 +6773,13 @@ Item {
             Row {
                 anchors.right: parent.right
                 spacing: 10
-                Button { variant: "text"; text: qsTr("Cancel"); onClicked: unpairSheet.close() }
+                    Button { variant: "text"; text: qsTr("Cancel"); onClicked: sheet.close() }
                 Button {
                     text: qsTr("Unpair")
                     onClicked: {
-                        AppController.unpair(unpairSheet.deviceId)
-                        unpairSheet.close()
+                            AppController.unpair(sheet.deviceId)
+                            sheet.close()
+                        }
                     }
                 }
             }
@@ -6451,16 +6787,21 @@ Item {
     }
 
     // Asks before clearing one kind of history: it can't be brought back.
-    Sheet {
+    OnDemand {
         id: clearOneSheet
+        Sheet {
+            id: sheet
         cardWidth: 420
         property string title: ""
         property string detail: ""
         property var action: null
-        function ask(title, detail, action) {
-            clearOneSheet.title = title
-            clearOneSheet.detail = detail
-            clearOneSheet.action = action
+        property string confirmText: ""
+        // `confirmText` names the button ("Clear" when left out).
+        function ask(title, detail, action, confirmText) {
+                sheet.title = title
+                sheet.detail = detail
+                sheet.action = action
+                sheet.confirmText = confirmText || ""
             open()
         }
         Column {
@@ -6468,7 +6809,7 @@ Item {
             spacing: 16
             Txt {
                 width: parent.width
-                text: clearOneSheet.title
+                    text: sheet.title
                 role: "headline"
                 wrapMode: Text.WordWrap
             }
@@ -6477,27 +6818,30 @@ Item {
                 wrapMode: Text.WordWrap
                 role: "body"
                 muted: true
-                text: clearOneSheet.detail
+                    text: sheet.detail
             }
             Row {
                 anchors.right: parent.right
                 spacing: 10
-                Button { variant: "text"; text: qsTr("Cancel"); onClicked: clearOneSheet.close() }
+                    Button { variant: "text"; text: qsTr("Cancel"); onClicked: sheet.close() }
                 Button {
                     iconPath: Icons.trash
-                    text: qsTr("Clear")
+                    text: sheet.confirmText.length > 0 ? sheet.confirmText : qsTr("Clear")
                     onClicked: {
-                        if (clearOneSheet.action)
-                            clearOneSheet.action()
-                        clearOneSheet.close()
+                            if (sheet.action)
+                                sheet.action()
+                            sheet.close()
+                        }
                     }
                 }
             }
         }
     }
 
-    Sheet {
+    OnDemand {
         id: clearEverythingSheet
+        Sheet {
+            id: sheet
         cardWidth: 420
         Column {
             width: parent.width
@@ -6518,13 +6862,14 @@ Item {
             Row {
                 anchors.right: parent.right
                 spacing: 10
-                Button { variant: "text"; text: qsTr("Cancel"); onClicked: clearEverythingSheet.close() }
+                    Button { variant: "text"; text: qsTr("Cancel"); onClicked: sheet.close() }
                 Button {
                     iconPath: Icons.trash
                     text: qsTr("Clear everything")
                     onClicked: {
                         AppController.clearEverything()
-                        clearEverythingSheet.close()
+                            sheet.close()
+                        }
                     }
                 }
             }
